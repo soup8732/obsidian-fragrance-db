@@ -1,0 +1,16 @@
+.vscode
+*.iml
+.idea
+
+node_modules
+
+# Built by `npm run build` and attached to a GitHub release. Do not commit.
+main.js
+*.map
+
+# Local plugin state and personal datasets. Never commit these.
+data.json
+fragrance-index.json
+*.pdf
+
+.DS_Store

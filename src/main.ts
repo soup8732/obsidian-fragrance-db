@@ -6,56 +6,18 @@ import {
 	PluginSettingTab,
 	Setting,
 	TFile,
-	normalizePath,
+	TFolder,
+	requestUrl,
 } from "obsidian";
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-interface FragranceNote {
-	name: string;
-	imageUrl?: string;
-}
-
-interface FragranceResult {
-	Name: string;
-	Brand: string;
-	Year?: string;
-	Gender?: string;
-	OilType?: string;
-	Country?: string;
-	Price?: string;
-	"Price Value"?: string;
-	Longevity?: string;
-	Sillage?: string;
-	Popularity?: string;
-	Confidence?: string;
-	rating?: string;
-	"Image URL"?: string;
-	"Purchase URL"?: string;
-	"Main Accords"?: string[];
-	"Main Accords Percentage"?: Record<string, string>;
-	"General Notes"?: string[];
-	"Season Ranking"?: { name: string; score: number }[];
-	"Occasion Ranking"?: { name: string; score: number }[];
-	"Image Fallbacks"?: string[];
-	Notes?: {
-		Top?: FragranceNote[];
-		Middle?: FragranceNote[];
-		Base?: FragranceNote[];
-	};
-}
-
-// Lean entry used in the local search index
-interface IndexEntry {
-	Name: string;
-	Brand: string;
-	Year?: string;
-	Gender?: string;
-	OilType?: string;
-	"Image URL"?: string;
-	"Main Accords"?: string[];
-	_full?: FragranceResult;
-}
+import {
+	type Fragrance,
+	buildFragranceNote,
+	clip,
+	formatFileName,
+	isRecord,
+	normalizeFragrance,
+	vaultRelativePath,
+} from "./format";
 
 interface FragranceDBSettings {
 	apiKey: string;
@@ -77,597 +39,666 @@ const DEFAULT_SETTINGS: FragranceDBSettings = {
 	searchMode: "local-then-api",
 };
 
-// ─── Fragella API ─────────────────────────────────────────────────────────────
+const API_ORIGIN = "https://api.fragella.com";
+const MAX_INDEX_BYTES = 20 * 1024 * 1024;
+const MAX_INDEX_ENTRIES = 100_000;
+const MAX_PASTE_CHARS = 8_000_000;
+
+interface Usage {
+	plan: string;
+	requestsMade: number;
+	requestsRemaining: number;
+	reset: string;
+}
 
 class FragellaAPI {
-	private baseUrl = "https://api.fragella.com/api/v1";
-	private apiKey: string;
-	constructor(apiKey: string) { this.apiKey = apiKey; }
-	private h() { return { "x-api-key": this.apiKey }; }
+	constructor(private apiKey: string) {}
 
-	async search(query: string, limit = 12): Promise<FragranceResult[]> {
-		const r = await fetch(`${this.baseUrl}/fragrances?search=${encodeURIComponent(query)}&limit=${limit}`, { headers: this.h() });
-		if (!r.ok) throw new Error(`Fragella ${r.status}: ${r.statusText}`);
-		return r.json();
+	private async get(path: string): Promise<unknown> {
+		const response = await requestUrl({
+			url: `${API_ORIGIN}${path}`,
+			method: "GET",
+			headers: { "x-api-key": this.apiKey },
+			throw: false,
+		});
+		if (response.status < 200 || response.status >= 300) {
+			throw new Error(`Fragella request failed (${response.status})`);
+		}
+		return response.json;
 	}
 
-	async checkUsage(): Promise<{ plan: string; requests_made: number; requests_remaining: number; reset: string }> {
-		const r = await fetch(`${this.baseUrl}/usage`, { headers: this.h() });
-		if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-		const d = await r.json();
+	async search(query: string, limit = 12): Promise<Fragrance[]> {
+		const q = clip(query, 120);
+		if (q.length < 2) return [];
+		const bounded = Math.max(1, Math.min(20, limit));
+		const body = await this.get(`/api/v1/fragrances?search=${encodeURIComponent(q)}&limit=${bounded}`);
+		if (!Array.isArray(body)) throw new Error("Fragella returned an unexpected response.");
+		return body.map((item) => normalizeFragrance(item)).filter((item): item is Fragrance => item !== null);
+	}
+
+	async checkUsage(): Promise<Usage> {
+		const body = await this.get("/api/v1/usage");
+		if (!isRecord(body)) throw new Error("Fragella returned an unexpected response.");
+		const usage = isRecord(body.usage) ? body.usage : {};
+		const billing = isRecord(body.billing_period) ? body.billing_period : {};
+		const reset = typeof billing.end === "string" ? new Date(billing.end).toLocaleDateString() : "unknown";
 		return {
-			plan: d.plan ?? "unknown",
-			requests_made: d.usage?.requests_made ?? 0,
-			requests_remaining: d.usage?.requests_remaining ?? 0,
-			reset: d.billing_period?.end ? new Date(d.billing_period.end).toLocaleDateString() : "unknown",
+			plan: clip(typeof body.plan === "string" ? body.plan : "unknown", 40) || "unknown",
+			requestsMade: typeof usage.requests_made === "number" ? usage.requests_made : 0,
+			requestsRemaining: typeof usage.requests_remaining === "number" ? usage.requests_remaining : 0,
+			reset: clip(reset, 40) || "unknown",
 		};
 	}
 }
 
-// ─── Local Fuzzy Search (trigram) ─────────────────────────────────────────────
-
-function buildTrigrams(s: string): Set<string> {
+function buildTrigrams(value: string): Set<string> {
 	const out = new Set<string>();
-	const t = s.toLowerCase().replace(/[^a-z0-9 ]/g, " ");
-	for (let i = 0; i < t.length - 2; i++) out.add(t.slice(i, i + 3));
+	const text = value.toLowerCase().replace(/[^a-z0-9 ]/g, " ");
+	for (let i = 0; i < text.length - 2; i++) out.add(text.slice(i, i + 3));
 	return out;
 }
 
 function trigramScore(query: string, target: string): number {
-	const qg = buildTrigrams(query);
-	const tg = buildTrigrams(target);
-	if (!qg.size || !tg.size) return 0;
+	const queryGrams = buildTrigrams(query);
+	const targetGrams = buildTrigrams(target);
+	if (!queryGrams.size || !targetGrams.size) return 0;
 	let hits = 0;
-	for (const g of qg) if (tg.has(g)) hits++;
-	return hits / qg.size;
+	for (const gram of queryGrams) if (targetGrams.has(gram)) hits++;
+	return hits / queryGrams.size;
 }
 
-function localSearch(index: IndexEntry[], query: string, limit = 12): IndexEntry[] {
+function localSearch(index: Fragrance[], query: string, limit = 12): Fragrance[] {
 	const q = query.toLowerCase().trim();
-	if (!q) return [];
+	if (q.length < 2) return [];
 	return index
 		.map((entry) => {
-			const combined = `${entry.Name} ${entry.Brand}`.toLowerCase();
-			const exact = combined.includes(q) ? 1.0 : 0;
-			const score = exact + trigramScore(q, combined);
-			return { entry, score };
+			const combined = `${entry.name} ${entry.brand}`.toLowerCase();
+			const exact = combined.includes(q) ? 1 : 0;
+			return { entry, score: exact + trigramScore(q, combined) };
 		})
-		.filter((x) => x.score > 0.1)
+		.filter((item) => item.score > 0.1)
 		.sort((a, b) => b.score - a.score)
 		.slice(0, limit)
-		.map((x) => x.entry);
+		.map((item) => item.entry);
 }
 
-// ─── Search Modal ─────────────────────────────────────────────────────────────
+function parseIndex(raw: string): Fragrance[] {
+	if (raw.length > MAX_PASTE_CHARS) throw new Error("That JSON is larger than 8 MB. Put the file in your vault and enter its path instead.");
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new Error("That isn't valid JSON.");
+	}
+	if (!Array.isArray(parsed)) throw new Error("Expected a JSON array of fragrances.");
+	const index: Fragrance[] = [];
+	for (const item of parsed) {
+		const frag = normalizeFragrance(item);
+		if (frag) index.push(frag);
+		if (index.length >= MAX_INDEX_ENTRIES) break;
+	}
+	if (!index.length) throw new Error("No fragrances with a name and brand were found.");
+	return index;
+}
+
+async function ensureFolder(app: App, folder: string): Promise<void> {
+	const parts = folder.split("/");
+	let current = "";
+	for (const part of parts) {
+		current = current ? `${current}/${part}` : part;
+		const existing = app.vault.getAbstractFileByPath(current);
+		if (existing instanceof TFolder) continue;
+		if (existing) throw new Error(`"${current}" exists and is not a folder.`);
+		await app.vault.createFolder(current);
+	}
+}
 
 class FragranceSearchModal extends Modal {
-	private plugin: FragranceDBPlugin;
-	private onChoose: (result: FragranceResult | IndexEntry) => void;
-	private results: (FragranceResult | IndexEntry)[] = [];
-	private selectedIndex = -1;
+	private results: Fragrance[] = [];
 	private resultEls: HTMLElement[] = [];
+	private selectedIndex = -1;
 
-	constructor(app: App, plugin: FragranceDBPlugin, onChoose: (r: FragranceResult | IndexEntry) => void) {
+	constructor(
+		app: App,
+		private plugin: FragranceDBPlugin,
+		private onChoose: (result: Fragrance) => void,
+	) {
 		super(app);
-		this.plugin = plugin;
-		this.onChoose = onChoose;
 	}
 
 	onOpen() {
 		const { contentEl } = this;
 		contentEl.empty();
-		contentEl.style.cssText = "padding:16px;min-width:480px;";
+		contentEl.addClass("fragrance-db-modal");
+		contentEl.addClass("fragrance-db-search-modal");
 
-		contentEl.createEl("h3", { text: "🔍 Search Fragrances" }).style.margin = "0 0 8px";
+		const mode = this.plugin.settings.searchMode;
+		const hasIndex = this.plugin.localIndex.length > 0 && mode !== "api";
+		const usesApi = mode !== "local";
 
-		const hasIndex = this.plugin.localIndex.length > 0;
-		const hint = contentEl.createEl("p");
-		hint.style.cssText = "font-size:0.78em;opacity:0.55;margin:0 0 10px;";
-		hint.textContent = hasIndex
-			? `📦 Local: ${this.plugin.localIndex.length.toLocaleString()} fragrances — instant, no API used`
-			: "🌐 API mode — one request per search. Load a local index for free unlimited search.";
-
-		const row = contentEl.createDiv();
-		row.style.cssText = "display:flex;gap:8px;margin-bottom:8px;";
-
-		const input = row.createEl("input", { type: "text" });
-		input.placeholder = hasIndex ? "Type to search…" : "Enter query then press Enter";
-		input.style.cssText = "flex:1;padding:8px 12px;border-radius:6px;font-size:1em;border:1px solid var(--background-modifier-border);background:var(--background-primary);color:var(--text-normal);";
-
-		const btn = row.createEl("button", { text: hasIndex ? "Search" : "Search API" });
-		btn.style.cssText = "padding:8px 16px;border-radius:6px;cursor:pointer;white-space:nowrap;";
-		if (!hasIndex && !this.plugin.settings.apiKey) btn.disabled = true;
-
-		const status = contentEl.createEl("p", { text: "" });
-		status.style.cssText = "font-size:0.82em;opacity:0.6;min-height:1.2em;margin:0 0 8px;";
-
-		const list = contentEl.createDiv();
-		list.style.cssText = "max-height:420px;overflow-y:auto;";
-
-		// Local search fires on every keypress
-		if (hasIndex) {
-			input.addEventListener("input", () => {
-				const q = input.value.trim();
-				if (q.length < 2) { list.empty(); status.textContent = ""; this.results = []; return; }
-				this.results = localSearch(this.plugin.localIndex, q, 12);
-				status.textContent = this.results.length ? `${this.results.length} results` : "No results.";
-				this.renderResults(list);
-			});
-		}
-
-		// API search fires on explicit submit
-		const doAPI = async () => {
-			const q = input.value.trim();
-			if (q.length < 2) { status.textContent = "Type at least 2 characters."; return; }
-			if (!this.plugin.settings.apiKey) { status.textContent = "⚠️ No API key in settings."; return; }
-			btn.disabled = true; btn.textContent = "Searching…";
-			list.empty(); this.results = []; this.resultEls = []; this.selectedIndex = -1;
-			try {
-				this.results = await this.plugin.api.search(q, 12);
-				status.textContent = this.results.length ? `${this.results.length} results — click or ↑↓ Enter` : "No results.";
-				this.renderResults(list);
-			} catch (e) {
-				status.textContent = `Error: ${(e as Error).message}`;
-			} finally { btn.disabled = false; btn.textContent = "Search API"; }
-		};
-
-		btn.addEventListener("click", doAPI);
-
-		input.addEventListener("keydown", (e) => {
-			if (e.key === "Enter") {
-				if (this.results.length && this.selectedIndex >= 0) {
-					e.preventDefault(); this.close(); this.onChoose(this.results[this.selectedIndex]);
-				} else if (!hasIndex) {
-					doAPI();
-				} else if (this.results.length) {
-					this.close(); this.onChoose(this.results[0]);
-				}
-			} else if (e.key === "ArrowDown") { e.preventDefault(); this.moveSelection(1); }
-			else if (e.key === "ArrowUp") { e.preventDefault(); this.moveSelection(-1); }
+		contentEl.createEl("h3", { text: "Search fragrances", cls: "fragrance-db-title" });
+		contentEl.createEl("p", {
+			cls: "fragrance-db-hint",
+			text: hasIndex
+				? `Local index: ${this.plugin.localIndex.length.toLocaleString()} fragrances. Search stays on this device.`
+				: "API search sends each query to Fragella. Load a local index to search without using the API.",
 		});
 
+		const row = contentEl.createDiv({ cls: "fragrance-db-row" });
+		const input = row.createEl("input", {
+			cls: "fragrance-db-input",
+			type: "text",
+			attr: { "aria-label": "Fragrance search" },
+		});
+		input.placeholder = hasIndex ? "Type to search" : "Enter a query, then press Enter";
+
+		const button = row.createEl("button", { text: hasIndex ? "Search" : "Search API", cls: "mod-cta" });
+		if (usesApi && !hasIndex && !this.plugin.settings.apiKey) button.disabled = true;
+
+		const status = contentEl.createEl("p", { cls: "fragrance-db-status" });
+		const list = contentEl.createDiv({ cls: "fragrance-db-results" });
+
+		const render = () => {
+			list.empty();
+			this.resultEls = [];
+			this.selectedIndex = -1;
+			for (let i = 0; i < this.results.length; i++) {
+				const item = this.results[i];
+				if (!item) continue;
+				const rowEl = list.createDiv({ cls: "fragrance-db-result" });
+				if (item.imageUrl) {
+					rowEl.createEl("img", {
+						cls: "fragrance-db-thumb",
+						attr: { src: item.imageUrl, alt: "", referrerpolicy: "no-referrer" },
+					});
+				} else {
+					rowEl.createDiv({ cls: "fragrance-db-thumb fragrance-db-thumb-empty", attr: { "aria-hidden": "true" } });
+				}
+				const info = rowEl.createDiv({ cls: "fragrance-db-result-info" });
+				info.createEl("span", { text: item.name, cls: "fragrance-db-result-name" });
+				info.createEl("span", {
+					text: [item.brand, item.year, item.oilType, item.gender].filter(Boolean).join(" · "),
+					cls: "fragrance-db-result-meta",
+				});
+				const accords = item.accords.slice(0, 4).join(", ");
+				if (accords) info.createEl("span", { text: accords, cls: "fragrance-db-result-accords" });
+				if (!item.complete && usesApi && this.plugin.settings.apiKey) {
+					rowEl.createEl("span", {
+						text: "Fetches details",
+						cls: "fragrance-db-badge",
+						attr: { title: "Creating the note will request this fragrance from Fragella" },
+					});
+				}
+				rowEl.addEventListener("mouseenter", () => this.select(i));
+				rowEl.addEventListener("click", () => {
+					this.close();
+					this.onChoose(item);
+				});
+				this.resultEls.push(rowEl);
+			}
+		};
+
+		const runLocal = () => {
+			const query = input.value.trim();
+			if (query.length < 2) {
+				list.empty();
+				status.setText("");
+				this.results = [];
+				return;
+			}
+			this.results = localSearch(this.plugin.localIndex, query, 12);
+			status.setText(this.results.length ? `${this.results.length} results` : "No results.");
+			render();
+		};
+
+		const runApi = async () => {
+			const query = input.value.trim();
+			if (query.length < 2) {
+				status.setText("Type at least 2 characters.");
+				return;
+			}
+			if (!this.plugin.settings.apiKey) {
+				status.setText("Add an API key in Fragrance DB settings.");
+				return;
+			}
+			button.disabled = true;
+			button.setText("Searching");
+			list.empty();
+			this.results = [];
+			try {
+				this.results = await this.plugin.api.search(query, 12);
+				status.setText(this.results.length ? `${this.results.length} results` : "No results.");
+				render();
+			} catch (error) {
+				status.setText(error instanceof Error ? error.message : "Search failed.");
+			} finally {
+				button.disabled = false;
+				button.setText("Search API");
+			}
+		};
+
+		if (hasIndex) input.addEventListener("input", runLocal);
+		button.addEventListener("click", () => {
+			if (hasIndex) runLocal();
+			else void runApi();
+		});
+		input.addEventListener("keydown", (event) => {
+			if (event.key === "ArrowDown") {
+				event.preventDefault();
+				this.move(1);
+			} else if (event.key === "ArrowUp") {
+				event.preventDefault();
+				this.move(-1);
+			} else if (event.key === "Enter") {
+				const selected = this.selectedIndex >= 0 ? this.results[this.selectedIndex] : undefined;
+				if (selected) {
+					event.preventDefault();
+					this.close();
+					this.onChoose(selected);
+				} else if (!hasIndex) {
+					void runApi();
+				} else if (this.results[0]) {
+					this.close();
+					this.onChoose(this.results[0]);
+				}
+			}
+		});
 		input.focus();
 	}
 
-	private moveSelection(dir: number) {
+	private select(index: number) {
+		this.resultEls.forEach((el) => el.removeClass("is-selected"));
+		this.selectedIndex = index;
+		this.resultEls[index]?.addClass("is-selected");
+		this.resultEls[index]?.scrollIntoView({ block: "nearest" });
+	}
+
+	private move(direction: number) {
 		if (!this.resultEls.length) return;
-		if (this.selectedIndex >= 0) this.resultEls[this.selectedIndex].style.background = "";
-		this.selectedIndex = Math.max(0, Math.min(this.resultEls.length - 1, this.selectedIndex + dir));
-		this.resultEls[this.selectedIndex].style.background = "var(--background-secondary-alt)";
-		this.resultEls[this.selectedIndex].scrollIntoView({ block: "nearest" });
+		const next = this.selectedIndex < 0 ? 0 : this.selectedIndex + direction;
+		this.select(Math.max(0, Math.min(this.resultEls.length - 1, next)));
 	}
 
-	private renderResults(container: HTMLElement) {
-		container.empty(); this.resultEls = []; this.selectedIndex = -1;
-		for (let i = 0; i < this.results.length; i++) {
-			const item = this.results[i];
-			const isLocalOnly = !(item as FragranceResult).Notes && !(item as FragranceResult)["Season Ranking"];
-			const el = container.createDiv();
-			el.style.cssText = "display:flex;align-items:center;gap:10px;padding:8px 6px;cursor:pointer;border-radius:5px;border-bottom:1px solid var(--background-modifier-border);";
-
-			const imgUrl = (item as FragranceResult)["Image URL"] ?? (item as IndexEntry)["Image URL"];
-			if (imgUrl) {
-				const img = el.createEl("img", { attr: { src: imgUrl, loading: "lazy" } });
-				img.style.cssText = "width:38px;height:38px;object-fit:contain;border-radius:4px;flex-shrink:0;";
-			} else {
-				const ph = el.createDiv();
-				ph.style.cssText = "width:38px;height:38px;border-radius:4px;background:var(--background-secondary);flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:1.3em;";
-				ph.textContent = "🧴";
-			}
-
-			const info = el.createDiv();
-			info.style.cssText = "display:flex;flex-direction:column;flex:1;min-width:0;";
-			const nameEl = info.createEl("span", { text: item.Name });
-			nameEl.style.cssText = "font-weight:600;font-size:0.92em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-			const meta = [item.Brand, item.Year, (item as IndexEntry).OilType, item.Gender].filter(Boolean).join(" · ");
-			info.createEl("span", { text: meta }).style.cssText = "font-size:0.76em;opacity:0.6;";
-			const accords = ((item as IndexEntry)["Main Accords"] ?? []).slice(0, 4).join(", ");
-			if (accords) info.createEl("span", { text: accords }).style.cssText = "font-size:0.72em;opacity:0.42;font-style:italic;";
-
-			if (isLocalOnly && this.plugin.settings.apiKey) {
-				const badge = el.createEl("span", { text: "→ API" });
-				badge.style.cssText = "font-size:0.65em;padding:2px 5px;border-radius:3px;background:var(--background-secondary);opacity:0.5;flex-shrink:0;";
-				badge.title = "Will fetch full data from Fragella API when selected";
-			}
-
-			el.addEventListener("mouseenter", () => {
-				this.resultEls.forEach(e => e.style.background = ""); el.style.background = "var(--background-secondary)"; this.selectedIndex = i;
-			});
-			el.addEventListener("mouseleave", () => { if (this.selectedIndex !== i) el.style.background = ""; });
-			el.addEventListener("click", () => { this.close(); this.onChoose(item); });
-			this.resultEls.push(el);
-		}
+	onClose() {
+		this.contentEl.empty();
 	}
-
-	onClose() { this.contentEl.empty(); }
 }
 
-// ─── Index Builder Modal ──────────────────────────────────────────────────────
-
 class IndexBuilderModal extends Modal {
-	private plugin: FragranceDBPlugin;
-	constructor(app: App, plugin: FragranceDBPlugin) { super(app); this.plugin = plugin; }
+	constructor(app: App, private plugin: FragranceDBPlugin) {
+		super(app);
+	}
 
 	onOpen() {
 		const { contentEl } = this;
 		contentEl.empty();
-		contentEl.style.cssText = "padding:16px;max-width:620px;";
-		contentEl.createEl("h3", { text: "📦 Build Local Search Index" });
+		contentEl.addClass("fragrance-db-modal");
+		contentEl.addClass("fragrance-db-index-modal");
+		contentEl.createEl("h3", { text: "Build local search index", cls: "fragrance-db-title" });
 		contentEl.createEl("p", {
-			text: "Paste a JSON array of fragrance objects below. Supports the Kaggle Fragrantica dataset, Kaggle Parfumo dataset, and raw Fragella API responses. The plugin extracts a lean search index (name, brand, year, gender, accords) and saves it to your vault for free instant search.",
-		}).style.cssText = "font-size:0.85em;opacity:0.7;margin-bottom:8px;";
+			cls: "fragrance-db-hint",
+			text: "Import a JSON array of fragrances. Kaggle Fragrantica, Kaggle Parfumo, and Fragella responses are recognized. The index is saved inside your vault and searched on this device.",
+		});
 
-		const links = contentEl.createEl("p");
-		links.style.cssText = "font-size:0.82em;margin-bottom:12px;";
-		links.innerHTML = `📥 Free datasets: <a href="https://www.kaggle.com/datasets/olgagmiufana1/fragrantica-com-fragrance-dataset">Kaggle Fragrantica (~20k)</a> &nbsp;·&nbsp; <a href="https://www.kaggle.com/datasets/olgagmiufana1/parfumo-fragrance-dataset">Kaggle Parfumo</a>`;
+		const links = contentEl.createEl("p", { cls: "fragrance-db-links" });
+		links.createEl("a", {
+			text: "Kaggle Fragrantica",
+			href: "https://www.kaggle.com/datasets/olgagmiufana1/fragrantica-com-fragrance-dataset",
+			attr: { rel: "noopener noreferrer", target: "_blank" },
+		});
+		links.createSpan({ text: " · " });
+		links.createEl("a", {
+			text: "Kaggle Parfumo",
+			href: "https://www.kaggle.com/datasets/olgagmiufana1/parfumo-fragrance-dataset",
+			attr: { rel: "noopener noreferrer", target: "_blank" },
+		});
 
-		const textarea = contentEl.createEl("textarea");
-		textarea.placeholder = '[{"Name":"Dior Sauvage","Brand":"Christian Dior","Year":"2015",...}, ...]';
-		textarea.style.cssText = "width:100%;height:150px;font-family:monospace;font-size:0.78em;padding:8px;border-radius:4px;border:1px solid var(--background-modifier-border);background:var(--background-primary);color:var(--text-normal);margin-bottom:10px;resize:vertical;box-sizing:border-box;";
+		const textarea = contentEl.createEl("textarea", { cls: "fragrance-db-textarea" });
+		textarea.placeholder = '[{"Name":"Dior Sauvage","Brand":"Christian Dior","Year":"2015"}]';
 
-		const nameRow = contentEl.createDiv();
-		nameRow.style.cssText = "display:flex;gap:8px;align-items:center;margin-bottom:12px;";
-		nameRow.createEl("label", { text: "Save as:" }).style.cssText = "white-space:nowrap;font-size:0.9em;";
-		const nameInput = nameRow.createEl("input", { type: "text", value: "fragrance-index.json" });
-		nameInput.style.cssText = "flex:1;padding:6px 10px;border-radius:4px;border:1px solid var(--background-modifier-border);background:var(--background-primary);color:var(--text-normal);";
+		const sourceRow = contentEl.createDiv({ cls: "fragrance-db-row" });
+		sourceRow.createEl("label", { text: "Or vault file", cls: "fragrance-db-label" });
+		const sourceInput = sourceRow.createEl("input", { type: "text", cls: "fragrance-db-input" });
+		sourceInput.placeholder = "imports/fragrances.json";
 
-		const status = contentEl.createEl("p", { text: "" });
-		status.style.cssText = "font-size:0.82em;min-height:1.4em;margin:0 0 8px;";
+		const nameRow = contentEl.createDiv({ cls: "fragrance-db-row" });
+		nameRow.createEl("label", { text: "Save as", cls: "fragrance-db-label" });
+		const nameInput = nameRow.createEl("input", { type: "text", cls: "fragrance-db-input", value: "fragrance-index.json" });
 
-		const btnRow = contentEl.createDiv();
-		btnRow.style.cssText = "display:flex;gap:8px;justify-content:flex-end;";
-		const cancelBtn = btnRow.createEl("button", { text: "Cancel" });
-		const buildBtn = btnRow.createEl("button", { text: "Build Index" });
-		buildBtn.style.cssText = "padding:6px 18px;";
-
-		cancelBtn.addEventListener("click", () => this.close());
-		buildBtn.addEventListener("click", async () => {
-			const raw = textarea.value.trim();
-			if (!raw) { status.textContent = "⚠️ Paste JSON data first."; return; }
-			buildBtn.disabled = true; buildBtn.textContent = "Processing…";
-			try {
-				let parsed: unknown[];
-				try { parsed = JSON.parse(raw); if (!Array.isArray(parsed)) throw new Error("Expected a JSON array."); }
-				catch { throw new Error("Invalid JSON — make sure it's a flat JSON array."); }
-
-				// Support multiple field name conventions
-				const index: IndexEntry[] = (parsed as Record<string, unknown>[]).map((f) => ({
-					Name: String(f["Name"] ?? f["name"] ?? f["perfume_name"] ?? f["fragrance_name"] ?? ""),
-					Brand: String(f["Brand"] ?? f["brand"] ?? f["brand_name"] ?? ""),
-					Year: String(f["Year"] ?? f["year"] ?? f["release_year"] ?? ""),
-					Gender: String(f["Gender"] ?? f["gender"] ?? ""),
-					OilType: String(f["OilType"] ?? f["oil_type"] ?? f["concentration"] ?? ""),
-					"Image URL": String(f["Image URL"] ?? f["image_url"] ?? f["imageUrl"] ?? ""),
-					"Main Accords": (f["Main Accords"] ?? f["main_accords"] ?? f["accords"] ?? []) as string[],
-				})).filter((e) => e.Name && e.Brand);
-
-				if (!index.length) throw new Error("No valid entries found. Check field names in your JSON.");
-
-				const fileName = nameInput.value.trim() || "fragrance-index.json";
-				const filePath = normalizePath(fileName);
-				const content = JSON.stringify(index);
-				const existing = this.plugin.app.vault.getAbstractFileByPath(filePath);
-				if (existing instanceof TFile) await this.plugin.app.vault.modify(existing, content);
-				else await this.plugin.app.vault.create(filePath, content);
-
-				this.plugin.settings.localIndexPath = filePath;
-				await this.plugin.saveSettings();
-				await this.plugin.loadLocalIndex();
-
-				status.textContent = `✅ ${index.length.toLocaleString()} fragrances indexed → ${filePath}`;
-				new Notice(`✅ Index built: ${index.length.toLocaleString()} fragrances`);
-			} catch (e) {
-				status.textContent = `❌ ${(e as Error).message}`;
-			} finally { buildBtn.disabled = false; buildBtn.textContent = "Build Index"; }
+		const status = contentEl.createEl("p", { cls: "fragrance-db-status" });
+		const actions = contentEl.createDiv({ cls: "fragrance-db-actions" });
+		const cancel = actions.createEl("button", { text: "Cancel" });
+		const build = actions.createEl("button", { text: "Build index", cls: "mod-cta" });
+		cancel.addEventListener("click", () => this.close());
+		build.addEventListener("click", () => {
+			void this.build(textarea.value, sourceInput.value, nameInput.value, status, build);
 		});
 	}
 
-	onClose() { this.contentEl.empty(); }
-}
-
-// ─── Note Builder ─────────────────────────────────────────────────────────────
-
-function buildFragranceNote(frag: FragranceResult, template?: string): string {
-	return template ? renderTemplate(template, frag) : buildDefaultNote(frag);
-}
-
-function buildDefaultNote(frag: FragranceResult): string {
-	const accords = frag["Main Accords"] ?? [];
-	const accordPct = frag["Main Accords Percentage"] ?? {};
-	const topNotes = frag.Notes?.Top?.map((n) => n.name) ?? frag["General Notes"] ?? [];
-	const midNotes = frag.Notes?.Middle?.map((n) => n.name) ?? [];
-	const baseNotes = frag.Notes?.Base?.map((n) => n.name) ?? [];
-	const allNotes = [...topNotes, ...midNotes, ...baseNotes];
-	const seasons = [...(frag["Season Ranking"] ?? [])].sort((a, b) => b.score - a.score);
-	const occasions = [...(frag["Occasion Ranking"] ?? [])].sort((a, b) => b.score - a.score);
-
-	const fm = [
-		"---",
-		`name: "${frag.Name}"`,
-		`brand: "${frag.Brand ?? ""}"`,
-		`year: ${frag.Year ?? ""}`,
-		`gender: "${frag.Gender ?? ""}"`,
-		`oil_type: "${frag.OilType ?? ""}"`,
-		`country: "${frag.Country ?? ""}"`,
-		`price: ${frag.Price ?? ""}`,
-		`price_value: "${frag["Price Value"] ?? ""}"`,
-		`longevity: "${frag.Longevity ?? ""}"`,
-		`sillage: "${frag.Sillage ?? ""}"`,
-		`rating: ${frag.rating ?? ""}`,
-		`popularity: "${frag.Popularity ?? ""}"`,
-		`confidence: "${frag.Confidence ?? ""}"`,
-		`accords: [${accords.map((a) => `"${a}"`).join(", ")}]`,
-		`top_notes: [${topNotes.map((n) => `"${n}"`).join(", ")}]`,
-		`middle_notes: [${midNotes.map((n) => `"${n}"`).join(", ")}]`,
-		`base_notes: [${baseNotes.map((n) => `"${n}"`).join(", ")}]`,
-		`all_notes: [${allNotes.map((n) => `"${n}"`).join(", ")}]`,
-		`best_season: "${seasons[0]?.name ?? ""}"`,
-		`best_occasion: "${occasions[0]?.name ?? ""}"`,
-		`image: "${frag["Image URL"] ?? ""}"`,
-		`purchase_url: "${frag["Purchase URL"] ?? ""}"`,
-		`tags: [fragrance]`,
-		"---",
-	].join("\n");
-
-	const body: string[] = [];
-	if (frag["Image URL"]) body.push(`![${frag.Name}](${frag["Image URL"]})\n`);
-	body.push(`# ${frag.Name}`);
-	body.push(`**${frag.Brand ?? ""}** · ${frag.Year ?? ""} · ${frag.OilType ?? ""} · ${frag.Gender ?? ""}\n`);
-
-	if (accords.length) {
-		body.push("## Accords");
-		body.push(accords.map((a) => accordPct[a] ? `\`${a}\` *(${accordPct[a]})*` : `\`${a}\``).join("  "));
-		body.push("");
-	}
-
-	if (topNotes.length || midNotes.length || baseNotes.length) {
-		body.push("## Note Pyramid");
-		body.push("| Layer | Notes |"); body.push("| --- | --- |");
-		if (topNotes.length) body.push(`| 🟡 **Top** | ${topNotes.join(", ")} |`);
-		if (midNotes.length) body.push(`| 🟠 **Middle** | ${midNotes.join(", ")} |`);
-		if (baseNotes.length) body.push(`| 🔴 **Base** | ${baseNotes.join(", ")} |`);
-		body.push("");
-	}
-
-	body.push("## Performance");
-	body.push("| Attribute | Value |"); body.push("| --- | --- |");
-	body.push(`| Longevity | ${frag.Longevity ?? "—"} |`);
-	body.push(`| Sillage | ${frag.Sillage ?? "—"} |`);
-	body.push(`| Rating | ⭐ ${frag.rating ?? "—"} / 5 |`);
-	body.push(`| Popularity | ${frag.Popularity ?? "—"} |`);
-	body.push(`| Price | ${frag.Price ? "$" + frag.Price : "—"} |`);
-	body.push(`| Value | ${frag["Price Value"] ?? "—"} |`);
-	body.push(`| Country | ${frag.Country ?? "—"} |`);
-	body.push("");
-
-	if (seasons.length) {
-		body.push("## When to Wear");
-		body.push("**Seasons**");
-		for (const s of seasons) body.push(`- ${cap(s.name)}: ${bar(s.score, 3)} *(${s.score.toFixed(2)})*`);
-		body.push("");
-		if (occasions.length) {
-			body.push("**Occasions**");
-			for (const o of occasions) body.push(`- ${cap(o.name)}: ${bar(o.score, 3)} *(${o.score.toFixed(2)})*`);
-			body.push("");
+	private async build(pasted: string, sourcePath: string, fileName: string, status: HTMLElement, build: HTMLButtonElement) {
+		build.disabled = true;
+		build.setText("Processing");
+		try {
+			const raw = sourcePath.trim() ? await this.readVaultJson(sourcePath) : pasted.trim();
+			if (!raw) {
+				status.setText("Paste JSON or enter a vault path to an existing JSON file.");
+				return;
+			}
+			const index = parseIndex(raw);
+			const path = vaultRelativePath(fileName.trim() || "fragrance-index.json");
+			if (!path || !path.toLowerCase().endsWith(".json")) {
+				status.setText("Save the index as a .json path inside the vault, without .. segments.");
+				return;
+			}
+			const content = JSON.stringify(index);
+			const existing = this.plugin.app.vault.getAbstractFileByPath(path);
+			if (existing instanceof TFile) await this.plugin.app.vault.modify(existing, content);
+			else if (existing) throw new Error("That path is already a folder.");
+			else {
+				const slash = path.lastIndexOf("/");
+				if (slash > 0) await ensureFolder(this.app, path.slice(0, slash));
+				await this.plugin.app.vault.create(path, content);
+			}
+			this.plugin.settings.localIndexPath = path;
+			await this.plugin.saveSettings();
+			await this.plugin.loadLocalIndex();
+			status.setText(`Indexed ${index.length.toLocaleString()} fragrances in ${path}.`);
+			new Notice(`Fragrance DB indexed ${index.length.toLocaleString()} fragrances.`);
+		} catch (error) {
+			status.setText(error instanceof Error ? error.message : "Couldn't build the index.");
+		} finally {
+			build.disabled = false;
+			build.setText("Build index");
 		}
 	}
 
-	body.push("## My Notes");
-	body.push("**Date tried:**\n**Where tried:**\n**My rating:**\n");
-	body.push("*(write your impressions here)*\n");
-	if (frag["Purchase URL"]) { body.push("---"); body.push(`[🛒 Purchase](${frag["Purchase URL"]})`); }
+	private async readVaultJson(input: string): Promise<string> {
+		const path = vaultRelativePath(input);
+		if (!path || !path.toLowerCase().endsWith(".json")) {
+			throw new Error("The source path must be a .json file inside the vault.");
+		}
+		const file = this.app.vault.getAbstractFileByPath(path);
+		if (!(file instanceof TFile)) throw new Error("That vault file was not found.");
+		if (file.stat.size > MAX_INDEX_BYTES) throw new Error("That file is larger than 20 MB.");
+		return this.app.vault.read(file);
+	}
 
-	return fm + "\n" + body.join("\n");
+	onClose() {
+		this.contentEl.empty();
+	}
 }
-
-function renderTemplate(template: string, frag: FragranceResult): string {
-	const top = frag.Notes?.Top?.map(n => n.name) ?? frag["General Notes"] ?? [];
-	const mid = frag.Notes?.Middle?.map(n => n.name) ?? [];
-	const base = frag.Notes?.Base?.map(n => n.name) ?? [];
-	const accords = frag["Main Accords"] ?? [];
-	const seasons = [...(frag["Season Ranking"] ?? [])].sort((a, b) => b.score - a.score);
-	const occasions = [...(frag["Occasion Ranking"] ?? [])].sort((a, b) => b.score - a.score);
-	const vars: Record<string, string> = {
-		"{{name}}": frag.Name, "{{brand}}": frag.Brand ?? "", "{{year}}": frag.Year ?? "",
-		"{{gender}}": frag.Gender ?? "", "{{oil_type}}": frag.OilType ?? "", "{{country}}": frag.Country ?? "",
-		"{{price}}": frag.Price ?? "", "{{price_value}}": frag["Price Value"] ?? "",
-		"{{longevity}}": frag.Longevity ?? "", "{{sillage}}": frag.Sillage ?? "",
-		"{{rating}}": frag.rating ?? "", "{{popularity}}": frag.Popularity ?? "",
-		"{{confidence}}": frag.Confidence ?? "", "{{accords}}": accords.join(", "),
-		"{{top_notes}}": top.join(", "), "{{middle_notes}}": mid.join(", "),
-		"{{base_notes}}": base.join(", "), "{{all_notes}}": [...top, ...mid, ...base].join(", "),
-		"{{image}}": frag["Image URL"] ?? "", "{{purchase_url}}": frag["Purchase URL"] ?? "",
-		"{{best_season}}": seasons[0]?.name ?? "", "{{best_occasion}}": occasions[0]?.name ?? "",
-		"{{season_ranking}}": seasons.map(s => `${cap(s.name)} (${s.score.toFixed(2)})`).join(", "),
-		"{{occasion_ranking}}": occasions.map(o => `${cap(o.name)} (${o.score.toFixed(2)})`).join(", "),
-	};
-	let r = template;
-	for (const [k, v] of Object.entries(vars)) r = r.replaceAll(k, v);
-	return r;
-}
-
-const bar = (score: number, max: number) => { const f = Math.max(0, Math.min(5, Math.round((score / max) * 5))); return "█".repeat(f) + "░".repeat(5 - f); };
-const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
-const sanitize = (s: string) => s.replace(/[\\/:*?"<>|]/g, "-").trim();
-const fmtName = (fmt: string, f: FragranceResult) =>
-	sanitize(fmt.replace("{{brand}}", f.Brand ?? "Unknown").replace("{{name}}", f.Name).replace("{{year}}", f.Year ?? ""));
-
-// ─── Main Plugin ──────────────────────────────────────────────────────────────
 
 export default class FragranceDBPlugin extends Plugin {
-	settings: FragranceDBSettings;
-	api: FragellaAPI;
-	localIndex: IndexEntry[] = [];
+	settings: FragranceDBSettings = { ...DEFAULT_SETTINGS };
+	api: FragellaAPI = new FragellaAPI("");
+	localIndex: Fragrance[] = [];
 
 	async onload() {
 		await this.loadSettings();
 		this.api = new FragellaAPI(this.settings.apiKey);
 		await this.loadLocalIndex();
 
-		this.addRibbonIcon("search", "Search Fragrances", () => this.openSearchModal());
-
-		this.addCommand({ id: "search-fragrance", name: "Search fragrance / cologne", callback: () => this.openSearchModal() });
-		this.addCommand({ id: "build-index", name: "Build local search index from JSON", callback: () => new IndexBuilderModal(this.app, this).open() });
+		this.addRibbonIcon("search", "Search fragrances", () => this.openSearchModal());
+		this.addCommand({ id: "search-fragrance", name: "Search fragrance", callback: () => this.openSearchModal() });
+		this.addCommand({ id: "build-index", name: "Build local search index", callback: () => new IndexBuilderModal(this.app, this).open() });
 		this.addCommand({
-			id: "check-usage", name: "Check Fragella API usage", callback: async () => {
-				if (!this.settings.apiKey) { new Notice("No API key set."); return; }
-				try {
-					const u = await this.api.checkUsage();
-					new Notice(`Fragella | Plan: ${u.plan} | Used: ${u.requests_made} | Remaining: ${u.requests_remaining} | Resets: ${u.reset}`);
-				} catch (e) { new Notice(`Error: ${(e as Error).message}`); }
-			}
+			id: "check-usage",
+			name: "Check Fragella API usage",
+			callback: () => void this.showUsage(),
 		});
-
 		this.addSettingTab(new FragranceDBSettingTab(this.app, this));
+	}
+
+	async loadSettings() {
+		const data: unknown = await this.loadData();
+		const stored = isRecord(data) ? data : {};
+		const mode = stored.searchMode;
+		this.settings = {
+			apiKey: clip(typeof stored.apiKey === "string" ? stored.apiKey : "", 256).replace(/\s/g, ""),
+			outputFolder: clip(typeof stored.outputFolder === "string" ? stored.outputFolder : "", 200) || DEFAULT_SETTINGS.outputFolder,
+			templatePath: clip(typeof stored.templatePath === "string" ? stored.templatePath : "", 300),
+			fileNameFormat: clip(typeof stored.fileNameFormat === "string" ? stored.fileNameFormat : "", 120) || DEFAULT_SETTINGS.fileNameFormat,
+			openAfterCreate: stored.openAfterCreate !== false,
+			localIndexPath: clip(typeof stored.localIndexPath === "string" ? stored.localIndexPath : "", 300),
+			searchMode: mode === "local" || mode === "api" || mode === "local-then-api" ? mode : DEFAULT_SETTINGS.searchMode,
+		};
+	}
+
+	async saveSettings() {
+		await this.saveData(this.settings);
+		this.api = new FragellaAPI(this.settings.apiKey);
 	}
 
 	async loadLocalIndex() {
 		this.localIndex = [];
-		if (!this.settings.localIndexPath) return;
-		const file = this.app.vault.getAbstractFileByPath(normalizePath(this.settings.localIndexPath));
+		const configured = this.settings.localIndexPath.trim();
+		if (!configured) return;
+		const path = vaultRelativePath(configured);
+		if (!path || !path.toLowerCase().endsWith(".json")) {
+			new Notice("Fragrance DB: the index path must be a .json file inside the vault.");
+			return;
+		}
+		const file = this.app.vault.getAbstractFileByPath(path);
 		if (!(file instanceof TFile)) return;
+		if (file.stat.size > MAX_INDEX_BYTES) {
+			new Notice("Fragrance DB: the index is larger than 20 MB and was not loaded.");
+			return;
+		}
 		try {
-			this.localIndex = JSON.parse(await this.app.vault.read(file));
-		} catch (e) {
-			new Notice("⚠️ Fragrance DB: failed to load local index.");
+			const parsed: unknown = JSON.parse(await this.app.vault.read(file));
+			if (!Array.isArray(parsed)) throw new Error("not an array");
+			const next: Fragrance[] = [];
+			for (const item of parsed) {
+				const frag = normalizeFragrance(item);
+				if (frag) next.push(frag);
+				if (next.length >= MAX_INDEX_ENTRIES) break;
+			}
+			this.localIndex = next;
+		} catch {
+			new Notice("Fragrance DB: couldn't read the local index.");
 		}
 	}
 
 	openSearchModal() {
-		if (!this.localIndex.length && !this.settings.apiKey) {
-			new Notice("⚠️ No local index and no API key. Set one in Fragrance DB settings."); return;
-		}
-		new FragranceSearchModal(this.app, this, (r) => this.handleResult(r)).open();
-	}
-
-	async handleResult(result: FragranceResult | IndexEntry) {
-		const isFull = !!(result as FragranceResult).Notes || !!(result as FragranceResult)["Season Ranking"] || !!(result as IndexEntry)._full;
-		if (isFull) {
-			await this.createNote((result as IndexEntry)._full ?? result as FragranceResult);
+		const mode = this.settings.searchMode;
+		const canLocal = this.localIndex.length > 0 && mode !== "api";
+		const canApi = mode !== "local" && this.settings.apiKey.length > 0;
+		if (!canLocal && !canApi) {
+			new Notice("Fragrance DB needs a local index or a Fragella API key. Open settings to add one.");
 			return;
 		}
-		// Local-only entry — fetch full data from API if possible
-		if (this.settings.apiKey && this.settings.searchMode !== "local") {
-			const n = new Notice(`Fetching "${result.Name}"…`, 0);
-			try {
-				const res = await this.api.search(`${result.Brand} ${result.Name}`, 1);
-				n.hide();
-				await this.createNote(res.length ? res[0] : result as FragranceResult);
-			} catch (e) {
-				n.hide();
-				new Notice(`API fetch failed, using local data: ${(e as Error).message}`);
-				await this.createNote(result as FragranceResult);
-			}
-		} else {
-			await this.createNote(result as FragranceResult);
+		new FragranceSearchModal(this.app, this, (result) => void this.handleResult(result)).open();
+	}
+
+	async showUsage() {
+		if (!this.settings.apiKey) {
+			new Notice("Add a Fragella API key in settings first.");
+			return;
+		}
+		try {
+			const usage = await this.api.checkUsage();
+			new Notice(`Fragella ${usage.plan}: ${usage.requestsMade} used, ${usage.requestsRemaining} remaining, resets ${usage.reset}.`);
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : "Couldn't check Fragella usage.");
 		}
 	}
 
-	async createNote(frag: FragranceResult) {
-		let tpl: string | undefined;
-		if (this.settings.templatePath) {
-			const tf = this.app.vault.getAbstractFileByPath(normalizePath(this.settings.templatePath));
-			if (tf instanceof TFile) tpl = await this.app.vault.read(tf);
+	private async handleResult(result: Fragrance) {
+		if (!result.complete && this.settings.apiKey && this.settings.searchMode !== "local") {
+			const pending = new Notice(`Fetching ${result.name} from Fragella.`, 0);
+			try {
+				const matches = await this.api.search(`${result.brand} ${result.name}`, 5);
+				pending.hide();
+				const exact = matches.find((item) => item.name.toLowerCase() === result.name.toLowerCase() && item.brand.toLowerCase() === result.brand.toLowerCase());
+				await this.createNote(exact ?? matches[0] ?? result);
+			} catch (error) {
+				pending.hide();
+				new Notice(error instanceof Error ? `Using local data. ${error.message}` : "Using local data.");
+				await this.createNote(result);
+			}
+			return;
 		}
-		const content = buildFragranceNote(frag, tpl);
-		const fileName = fmtName(this.settings.fileNameFormat, frag);
-		const folder = normalizePath(this.settings.outputFolder);
-		const filePath = normalizePath(`${folder}/${fileName}.md`);
+		await this.createNote(result);
+	}
 
-		if (!this.app.vault.getAbstractFileByPath(folder)) await this.app.vault.createFolder(folder);
+	private async createNote(frag: Fragrance) {
+		let template: string | undefined;
+		const templatePath = vaultRelativePath(this.settings.templatePath);
+		if (this.settings.templatePath.trim()) {
+			if (!templatePath || !templatePath.toLowerCase().endsWith(".md")) {
+				new Notice("Fragrance DB: the template path must be a .md file inside the vault.");
+				return;
+			}
+			const templateFile = this.app.vault.getAbstractFileByPath(templatePath);
+			if (templateFile instanceof TFile) template = await this.app.vault.read(templateFile);
+			else {
+				new Notice("Fragrance DB: template file was not found. The note was not created.");
+				return;
+			}
+		}
+
+		const folder = vaultRelativePath(this.settings.outputFolder) ?? DEFAULT_SETTINGS.outputFolder;
+		const fileName = formatFileName(this.settings.fileNameFormat, frag);
+		const filePath = `${folder}/${fileName}.md`;
+		try {
+			await ensureFolder(this.app, folder);
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : "Couldn't create the output folder.");
+			return;
+		}
+
 		const existing = this.app.vault.getAbstractFileByPath(filePath);
 		if (existing instanceof TFile) {
 			new Notice(`Note already exists: ${fileName}`);
 			if (this.settings.openAfterCreate) await this.app.workspace.getLeaf(false).openFile(existing);
 			return;
 		}
-		const file = await this.app.vault.create(filePath, content);
-		new Notice(`✅ Created: ${fileName}`);
+		const file = await this.app.vault.create(filePath, buildFragranceNote(frag, template));
+		new Notice(`Created ${fileName}`);
 		if (this.settings.openAfterCreate) await this.app.workspace.getLeaf(false).openFile(file);
 	}
-
-	async loadSettings() { this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData()); }
-	async saveSettings() { await this.saveData(this.settings); this.api = new FragellaAPI(this.settings.apiKey); }
 }
 
-// ─── Settings Tab ─────────────────────────────────────────────────────────────
-
 class FragranceDBSettingTab extends PluginSettingTab {
-	plugin: FragranceDBPlugin;
-	constructor(app: App, plugin: FragranceDBPlugin) { super(app, plugin); this.plugin = plugin; }
+	constructor(app: App, private plugin: FragranceDBPlugin) {
+		super(app, plugin);
+	}
 
 	display() {
 		const { containerEl } = this;
 		containerEl.empty();
-		containerEl.createEl("h2", { text: "Fragrance DB Settings" });
-
-		containerEl.createEl("h3", { text: "🔍 Search" });
+		containerEl.createEl("h2", { text: "Fragrance DB" });
+		containerEl.createEl("h3", { text: "Search" });
 
 		new Setting(containerEl)
 			.setName("Search mode")
-			.setDesc("'Local → API' uses local index when available, falls back to API. 'Local only' never calls the API for search.")
-			.addDropdown((d) => d
-				.addOption("local-then-api", "Local (free) → API fallback")
+			.setDesc("Local search reads the index in your vault. API search sends the query to Fragella. Local, then API uses the index to search and Fragella only when a note needs full details.")
+			.addDropdown((dropdown) => dropdown
+				.addOption("local-then-api", "Local, then API")
 				.addOption("local", "Local only")
 				.addOption("api", "API only")
 				.setValue(this.plugin.settings.searchMode)
-				.onChange(async (v) => { this.plugin.settings.searchMode = v as FragranceDBSettings["searchMode"]; await this.plugin.saveSettings(); })
-			);
+				.onChange(async (value) => {
+					if (value !== "local" && value !== "api" && value !== "local-then-api") return;
+					this.plugin.settings.searchMode = value;
+					await this.plugin.saveSettings();
+				}));
 
 		new Setting(containerEl)
 			.setName("Local index file")
-			.setDesc("Path to your JSON search index inside the vault. Use the 'Build local search index' command to create it.")
-			.addText((t) => t.setPlaceholder("fragrance-index.json").setValue(this.plugin.settings.localIndexPath)
-				.onChange(async (v) => { this.plugin.settings.localIndexPath = v; await this.plugin.saveSettings(); await this.plugin.loadLocalIndex(); })
-			)
-			.addButton((b) => b.setButtonText("Reload").onClick(async () => {
+			.setDesc("Vault path of the JSON index. Use Build local search index to create one.")
+			.addText((text) => text
+				.setPlaceholder("fragrance-index.json")
+				.setValue(this.plugin.settings.localIndexPath)
+				.onChange(async (value) => {
+					this.plugin.settings.localIndexPath = value.trim();
+					await this.plugin.saveSettings();
+				}))
+			.addButton((button) => button.setButtonText("Reload").onClick(async () => {
 				await this.plugin.loadLocalIndex();
-				new Notice(this.plugin.localIndex.length ? `✅ ${this.plugin.localIndex.length.toLocaleString()} fragrances` : "⚠️ Index not found");
+				new Notice(this.plugin.localIndex.length
+					? `Loaded ${this.plugin.localIndex.length.toLocaleString()} fragrances.`
+					: "Index file was not found.");
+				this.display();
 			}));
 
 		containerEl.createEl("p", {
+			cls: "fragrance-db-setting-note",
 			text: this.plugin.localIndex.length
-				? `✅ Index active: ${this.plugin.localIndex.length.toLocaleString()} fragrances`
-				: "⚠️ No index loaded — use the 'Build local search index' command",
-		}).style.cssText = "font-size:0.82em;opacity:0.6;margin:-6px 0 10px 2px;";
+				? `Index loaded: ${this.plugin.localIndex.length.toLocaleString()} fragrances.`
+				: "No index loaded.",
+		});
 
 		new Setting(containerEl)
 			.setName("Build local index")
-			.setDesc("Import a JSON dataset to enable free unlimited search.")
-			.addButton((b) => b.setButtonText("Open index builder").onClick(() => new IndexBuilderModal(this.app, this.plugin).open()));
-
-		containerEl.createEl("h3", { text: "🌐 Fragella API" });
-		containerEl.createEl("p", {
-			text: "Optional. Used only when creating a note from a local index result (1 API call per note created). Free tier: 20 req/month.",
-		}).style.cssText = "font-size:0.83em;opacity:0.65;margin:-6px 0 10px;";
-
-		new Setting(containerEl).setName("API key").setDesc("api.fragella.com → Developer Dashboard")
-			.addText((t) => t.setPlaceholder("your-api-key").setValue(this.plugin.settings.apiKey)
-				.onChange(async (v) => { this.plugin.settings.apiKey = v.trim(); await this.plugin.saveSettings(); })
-			)
-			.addButton((b) => b.setButtonText("Check usage").onClick(async () => {
-				if (!this.plugin.settings.apiKey) { new Notice("No API key set."); return; }
-				try { const u = await this.plugin.api.checkUsage(); new Notice(`Plan: ${u.plan} | Used: ${u.requests_made} | Remaining: ${u.requests_remaining} | Resets: ${u.reset}`); }
-				catch (e) { new Notice(`Error: ${(e as Error).message}`); }
+			.setDesc("Import a JSON dataset so search does not call the API.")
+			.addButton((button) => button.setButtonText("Open index builder").onClick(() => {
+				new IndexBuilderModal(this.app, this.plugin).open();
 			}));
 
-		containerEl.createEl("h3", { text: "📁 Output" });
+		containerEl.createEl("h3", { text: "Fragella API" });
+		containerEl.createEl("p", {
+			cls: "fragrance-db-setting-note",
+			text: "Optional. The key is stored in this plugin's data.json on your device and is sent only to api.fragella.com.",
+		});
 
-		new Setting(containerEl).setName("Output folder").addText((t) =>
-			t.setPlaceholder("Fragrances").setValue(this.plugin.settings.outputFolder)
-				.onChange(async (v) => { this.plugin.settings.outputFolder = v; await this.plugin.saveSettings(); }));
+		new Setting(containerEl)
+			.setName("API key")
+			.setDesc("From the Fragella developer dashboard. Leave blank to stay offline.")
+			.addText((text) => {
+				text.inputEl.type = "password";
+				text.inputEl.autocomplete = "off";
+				text.setPlaceholder("Fragella API key")
+					.setValue(this.plugin.settings.apiKey)
+					.onChange(async (value) => {
+						this.plugin.settings.apiKey = value.trim().replace(/\s/g, "");
+						await this.plugin.saveSettings();
+					});
+			})
+			.addButton((button) => button.setButtonText("Check usage").onClick(() => void this.plugin.showUsage()));
 
-		new Setting(containerEl).setName("File name format").setDesc("Supports: {{brand}}, {{name}}, {{year}}")
-			.addText((t) => t.setPlaceholder("{{brand}} - {{name}}").setValue(this.plugin.settings.fileNameFormat)
-				.onChange(async (v) => { this.plugin.settings.fileNameFormat = v; await this.plugin.saveSettings(); }));
+		containerEl.createEl("h3", { text: "Output" });
 
-		new Setting(containerEl).setName("Template file path")
-			.setDesc("Optional. Path to a .md template. Variables: {{name}} {{brand}} {{year}} {{oil_type}} {{gender}} {{country}} {{price}} {{longevity}} {{sillage}} {{rating}} {{accords}} {{top_notes}} {{middle_notes}} {{base_notes}} {{all_notes}} {{best_season}} {{best_occasion}} {{season_ranking}} {{occasion_ranking}} {{image}} {{purchase_url}}")
-			.addText((t) => t.setPlaceholder("Templates/Fragrance Template.md").setValue(this.plugin.settings.templatePath)
-				.onChange(async (v) => { this.plugin.settings.templatePath = v; await this.plugin.saveSettings(); }));
+		new Setting(containerEl)
+			.setName("Output folder")
+			.setDesc("Vault folder for new notes. Parent folders are created when missing.")
+			.addText((text) => text
+				.setPlaceholder("Fragrances")
+				.setValue(this.plugin.settings.outputFolder)
+				.onChange(async (value) => {
+					this.plugin.settings.outputFolder = value.trim();
+					await this.plugin.saveSettings();
+				}));
 
-		new Setting(containerEl).setName("Open note after creating")
-			.addToggle((tog) => tog.setValue(this.plugin.settings.openAfterCreate)
-				.onChange(async (v) => { this.plugin.settings.openAfterCreate = v; await this.plugin.saveSettings(); }));
+		new Setting(containerEl)
+			.setName("File name format")
+			.setDesc("Tokens: {{brand}}, {{name}}, {{year}}.")
+			.addText((text) => text
+				.setPlaceholder("{{brand}} - {{name}}")
+				.setValue(this.plugin.settings.fileNameFormat)
+				.onChange(async (value) => {
+					this.plugin.settings.fileNameFormat = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName("Template file")
+			.setDesc("Optional vault path to a Markdown template. Put each token inside quotes in frontmatter. Tokens: {{name}} {{brand}} {{year}} {{oil_type}} {{gender}} {{country}} {{price}} {{price_value}} {{longevity}} {{sillage}} {{rating}} {{popularity}} {{confidence}} {{accords}} {{top_notes}} {{middle_notes}} {{base_notes}} {{all_notes}} {{best_season}} {{best_occasion}} {{season_ranking}} {{occasion_ranking}} {{image}} {{purchase_url}}.")
+			.addText((text) => text
+				.setPlaceholder("Templates/Fragrance Template.md")
+				.setValue(this.plugin.settings.templatePath)
+				.onChange(async (value) => {
+					this.plugin.settings.templatePath = value.trim();
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName("Open note after creating")
+			.addToggle((toggle) => toggle
+				.setValue(this.plugin.settings.openAfterCreate)
+				.onChange(async (value) => {
+					this.plugin.settings.openAfterCreate = value;
+					await this.plugin.saveSettings();
+				}));
 	}
 }

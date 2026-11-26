@@ -1,36 +1,116 @@
-/* Fragrance DB Plugin Styles */
-
-.fragrance-suggestion {
-  display: flex;
-  align-items: center;
-  padding: 4px 0;
+.fragrance-db-modal {
+	padding: 16px;
 }
 
-.fragrance-thumb {
-  width: 40px;
-  height: 40px;
-  object-fit: contain;
-  border-radius: 4px;
-  margin-right: 10px;
-  flex-shrink: 0;
-  background: var(--background-secondary);
+.fragrance-db-search-modal {
+	width: 520px;
+	max-width: 100%;
 }
 
-.fragrance-info {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
+.fragrance-db-index-modal {
+	width: 620px;
+	max-width: 100%;
 }
 
-.fragrance-info span:first-child {
-  font-weight: 600;
-  font-size: 0.95em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.fragrance-db-title {
+	margin-top: 0;
 }
 
-.brand-result-item:hover {
-  background: var(--background-secondary);
+.fragrance-db-hint,
+.fragrance-db-status,
+.fragrance-db-setting-note,
+.fragrance-db-links {
+	color: var(--text-muted);
+	font-size: 0.85em;
+}
+
+.fragrance-db-row {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+	margin-bottom: 8px;
+}
+
+.fragrance-db-input,
+.fragrance-db-textarea {
+	flex: 1;
+	width: 100%;
+	box-sizing: border-box;
+}
+
+.fragrance-db-textarea {
+	height: 150px;
+	margin-bottom: 10px;
+	font-family: var(--font-monospace);
+	resize: vertical;
+}
+
+.fragrance-db-label {
+	white-space: nowrap;
+}
+
+.fragrance-db-results {
+	max-height: 420px;
+	overflow-y: auto;
+}
+
+.fragrance-db-result {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 6px;
+	cursor: pointer;
+	border-radius: 6px;
+}
+
+.fragrance-db-result:hover,
+.fragrance-db-result.is-selected {
+	background: var(--background-secondary-alt);
+}
+
+.fragrance-db-thumb {
+	width: 38px;
+	height: 38px;
+	object-fit: contain;
+	border-radius: 4px;
+	flex-shrink: 0;
+	background: var(--background-secondary);
+}
+
+.fragrance-db-result-info {
+	display: flex;
+	flex-direction: column;
+	flex: 1;
+	min-width: 0;
+}
+
+.fragrance-db-result-name {
+	font-weight: 600;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.fragrance-db-result-meta,
+.fragrance-db-result-accords {
+	color: var(--text-muted);
+	font-size: 0.8em;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.fragrance-db-badge {
+	flex-shrink: 0;
+	font-size: 0.7em;
+	color: var(--text-muted);
+	background: var(--background-secondary);
+	border-radius: 4px;
+	padding: 2px 6px;
+}
+
+.fragrance-db-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
 }
