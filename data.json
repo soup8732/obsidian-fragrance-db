@@ -1,0 +1,9 @@
+{
+  "apiKey": "57c47a7b7568fc3c7ddae18d60e8fa408fe01c2d2bf041fc56aefb1b6fa67d2d",
+  "outputFolder": "Fragrances/Fragrances List",
+  "templatePath": "Templates/Fragrance Template.md",
+  "fileNameFormat": "{{brand}} - {{name}}",
+  "openAfterCreate": true,
+  "localIndexPath": "",
+  "searchMode": "api"
+}

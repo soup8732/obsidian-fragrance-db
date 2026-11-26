@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-fragrance-db",
+  "name": "Fragrance DB",
+  "version": "1.0.0",
+  "minAppVersion": "0.15.0",
+  "description": "Search and import fragrance/cologne metadata into your vault using the Fragella API.",
+  "author": "You",
+  "authorUrl": "",
+  "isDesktopOnly": false
+}
