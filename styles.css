@@ -3,17 +3,13 @@
 }
 
 .fragrance-db-search-modal {
-	width: 520px;
+	width: 560px;
 	max-width: 100%;
 }
 
 .fragrance-db-index-modal {
 	width: 620px;
 	max-width: 100%;
-}
-
-.fragrance-db-title {
-	margin-top: 0;
 }
 
 .fragrance-db-hint,

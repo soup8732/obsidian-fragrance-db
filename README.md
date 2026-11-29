@@ -11,7 +11,7 @@ Search colognes and fragrances from inside Obsidian and save a note for each one
 - **Telemetry.** None. There are no analytics, ads, or third-party trackers in the plugin.
 - **Source.** This repository is the complete source. Releases contain the built `main.js`, `manifest.json`, and `styles.css`.
 
-The API key is stored in the plugin’s local `data.json` (`.obsidian/plugins/fragrance-db/data.json`). Do not commit that file, an index export, or any other personal data.
+The API key is stored in the plugin’s local `data.json` (`<vault>/.obsidian/plugins/fragrance-db/data.json` with the default config folder). Do not commit that file, an index export, or any other personal data. Do not commit that file, an index export, or any other personal data.
 
 ## Install
 
@@ -41,7 +41,7 @@ Community plugins load `main.js` from a release. It is not committed to this rep
 
 | Search mode | What happens |
 | --- | --- |
-| Local, then API | Search hits the vault index. Creating a note from a lean row requests that fragrance from Fragella when a key is set. |
+| Local, then API | Search hits the vault index. If nothing matches, **Search Fragella** (or Enter) sends the query to Fragella. Creating a note from a row without full details (seasons, occasions, longevity or sillage) requests that fragrance from Fragella and fills in missing fields from the local row. |
 | Local only | Never calls the API. Notes contain whatever the index stored. |
 | API only | Every search calls Fragella. |
 
@@ -51,7 +51,7 @@ An existing note is never overwritten. If the file name already exists, the plug
 
 Command palette: **Build local search index**.
 
-Paste a JSON array, or point at a `.json` file already in the vault. Recognized fields include Fragella (`Name`, `Brand`, `Notes`) and common dataset names (`perfume_name`, `brand_name`, `main_accords`). The index is capped at 20 MB and 100,000 rows.
+Paste a JSON array (up to 8 MB), or point at a `.json` file already in the vault (up to 20 MB). Recognized fields include Fragella (`Name`, `Brand`, `Notes`) and common dataset names (`perfume_name`, `brand_name`, `main_accords`). The index is capped at 100,000 rows and loads after Obsidian finishes starting up.
 
 Free starting points (you download these yourself; they are not bundled):
 
@@ -60,9 +60,11 @@ Free starting points (you download these yourself; they are not bundled):
 
 ### Notes and templates
 
-Without a template, the plugin writes YAML frontmatter and a review stub. A sample template lives at [`templates/Fragrance Template.md`](templates/Fragrance%20Template.md). Copy it into your vault and set **Template file** to that path.
+Without a template, the plugin writes YAML frontmatter, collection fields (`status`, `owned`, `tried`, `my_rating`), and a review stub. A sample template lives at [`templates/Fragrance Template.md`](templates/Fragrance%20Template.md). Copy it into your vault and set **Template file** to that path.
 
-Put tokens inside double quotes in frontmatter (`name: "{{name}}"`). Values are escaped for quotes and backslashes, and image / purchase URLs are kept only when they are `https`.
+In frontmatter, put text tokens inside double quotes (`name: "{{name}}"`) and use list tokens without quotes (`accords: {{accords_list}}`). List tokens (`{{accords_list}}`, `{{top_notes_list}}`, `{{middle_notes_list}}`, `{{base_notes_list}}`, `{{all_notes_list}}`) produce real YAML lists, so you can filter your collection by accord or note in Bases or Dataview.
+
+Frontmatter values are escaped for quotes and backslashes. Values in the note body are escaped so dataset text cannot create links, embeds, tags, or HTML. Image and purchase URLs are kept only when they are `https`.
 
 File names accept `{{brand}}`, `{{name}}`, and `{{year}}`. Characters that are illegal in file names are removed.
 
@@ -75,14 +77,14 @@ File names accept `{{brand}}`, `{{name}}`, and `{{year}}`. Characters that are i
 Node.js 22 or newer.
 
 ```bash
-npm install
+npm ci          # install the locked dependencies
 npm run dev     # rebuild main.js on change
 npm run check   # typecheck and format checks
-npm run lint
+npm run lint    # eslint-plugin-obsidianmd recommended rules
 npm run build   # production main.js
 ```
 
-Copy `main.js`, `manifest.json`, and `styles.css` into a vault’s `.obsidian/plugins/fragrance-db/` folder while developing. Use a copy of your vault, not the only copy.
+Copy `main.js`, `manifest.json`, and `styles.css` into your vault's `<config folder>/plugins/fragrance-db/` folder (the config folder is `.obsidian` by default) while developing. Use a copy of your vault, not the only copy.
 
 ## Publish a release
 

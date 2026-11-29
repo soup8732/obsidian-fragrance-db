@@ -12,11 +12,11 @@ sillage: "{{sillage}}"
 rating: "{{rating}}"
 popularity: "{{popularity}}"
 confidence: "{{confidence}}"
-accords: "{{accords}}"
-top_notes: "{{top_notes}}"
-middle_notes: "{{middle_notes}}"
-base_notes: "{{base_notes}}"
-all_notes: "{{all_notes}}"
+accords: {{accords_list}}
+top_notes: {{top_notes_list}}
+middle_notes: {{middle_notes_list}}
+base_notes: {{base_notes_list}}
+all_notes: {{all_notes_list}}
 best_season: "{{best_season}}"
 best_occasion: "{{best_occasion}}"
 image: "{{image}}"
