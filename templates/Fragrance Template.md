@@ -22,7 +22,7 @@ best_occasion: "{{best_occasion}}"
 image: "{{image}}"
 purchase_url: "{{purchase_url}}"
 tags: [fragrance]
-status: wishlist
+status: "wishlist"
 owned: false
 tried: false
 my_rating:

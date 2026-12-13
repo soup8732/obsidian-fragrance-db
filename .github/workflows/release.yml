@@ -18,6 +18,20 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Verify release tag matches manifest and versions
+        run: |
+          node -e '
+            const fs = require("fs");
+            const tag = process.env.GITHUB_REF_NAME;
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const versions = JSON.parse(fs.readFileSync("versions.json", "utf8"));
+            if (manifest.version !== tag) {
+              throw new Error(`manifest.json version (${manifest.version}) does not match tag (${tag})`);
+            }
+            if (!(tag in versions)) {
+              throw new Error(`versions.json is missing entry for tag (${tag})`);
+            }
+          '
       - run: npm run lint
       - run: npm run check
       - run: npm run build

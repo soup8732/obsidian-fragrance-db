@@ -28,9 +28,16 @@ export interface Fragrance {
 	topNotes: string[];
 	middleNotes: string[];
 	baseNotes: string[];
+	generalNotes: string[];
 	seasons: Rank[];
 	occasions: Rank[];
 	complete: boolean;
+}
+
+export interface SearchKey {
+	name: string;
+	brand: string;
+	text: string;
 }
 
 const MAX_TEXT = 300;
@@ -38,13 +45,20 @@ const MAX_LIST = 40;
 export const MAX_INDEX_ENTRIES = 100_000;
 export const MAX_PASTE_CHARS = 8_000_000;
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function clip(value: string, max = MAX_TEXT): string {
-	// eslint-disable-next-line no-control-regex -- stripping control characters is the point.
-	return value.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+	return value
+		// eslint-disable-next-line no-control-regex -- stripping control, Unicode line separator, and bidi override characters is the point.
+		.replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, max);
 }
 
 function asString(value: unknown, max = MAX_TEXT): string {
@@ -61,8 +75,21 @@ function pickString(record: Record<string, unknown>, keys: string[], max = MAX_T
 	return "";
 }
 
+function uniqueStrings(items: string[]): string[] {
+	const seen = new Set<string>();
+	const result: string[] = [];
+	for (const item of items) {
+		const key = item.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		result.push(item);
+	}
+	return result;
+}
+
 function asStringList(value: unknown, maxItems = MAX_LIST): string[] {
 	const source: unknown[] = typeof value === "string" ? value.split(",") : Array.isArray(value) ? value : [];
+	const seen = new Set<string>();
 	const names: string[] = [];
 	for (const item of source) {
 		const name = typeof item === "string"
@@ -70,10 +97,31 @@ function asStringList(value: unknown, maxItems = MAX_LIST): string[] {
 			: isRecord(item)
 				? asString(item.name, 80)
 				: "";
-		if (name) names.push(name);
+		if (!name) continue;
+		const key = name.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		names.push(name);
 		if (names.length >= maxItems) break;
 	}
 	return names;
+}
+
+function collectNumberedAccords(record: Record<string, unknown>): string[] {
+	const found: string[] = [];
+	for (let i = 1; i <= 10; i++) {
+		const val = asString(record[`mainaccord${i}`], 80);
+		if (val) found.push(val);
+	}
+	return uniqueStrings(found);
+}
+
+function normalizeYear(value: string): string {
+	return /^\d{4}\.0+$/.test(value) ? value.slice(0, 4) : value;
+}
+
+function normalizeRating(value: string): string {
+	return /^\d+,\d+$/.test(value) ? value.replace(",", ".") : value;
 }
 
 function asRankings(value: unknown): Rank[] {
@@ -90,7 +138,60 @@ function asRankings(value: unknown): Rank[] {
 	return ranks;
 }
 
-/** https URLs only, with no credentials and no characters that break Markdown. */
+function isPrivateOrLocalHost(hostname: string): boolean {
+	const host = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+	if (
+		!host
+		|| host === "localhost"
+		|| host.endsWith(".localhost")
+		|| host.endsWith(".local")
+		|| host.endsWith(".internal")
+		|| host.endsWith(".arpa")
+		|| /^\d+$/.test(host)
+	) {
+		return true;
+	}
+	const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+	if (ipv4) {
+		const a = Number(ipv4[1]);
+		const b = Number(ipv4[2]);
+		if (
+			a === 0
+			|| a === 10
+			|| a === 127
+			|| (a === 169 && b === 254)
+			|| (a === 172 && b >= 16 && b <= 31)
+			|| (a === 192 && b === 168)
+			|| (a === 100 && b >= 64 && b <= 127)
+			|| a >= 224
+		) {
+			return true;
+		}
+		return false;
+	}
+	if (host.includes(":")) {
+		if (
+			host === "::"
+			|| host === "::1"
+			|| host.startsWith("::ffff:")
+			|| /^0{0,4}(?::0{0,4})*:0{0,3}[01]$/.test(host)
+		) {
+			return true;
+		}
+		const first = host.split(":")[0] ?? "";
+		if (first) {
+			const group = parseInt(first, 16);
+			if (!Number.isNaN(group)) {
+				if ((group & 0xfe00) === 0xfc00 || (group & 0xffc0) === 0xfe80 || (group & 0xff00) === 0xff00) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/** Public https URLs only, with no credentials, private/local hosts, or Markdown-breaking characters. */
 export function httpsUrl(value: unknown): string {
 	const raw = asString(value, 2000);
 	if (!raw) return "";
@@ -101,7 +202,8 @@ export function httpsUrl(value: unknown): string {
 		return "";
 	}
 	if (url.protocol !== "https:" || url.username || url.password) return "";
-	if (/[\s<>"'\\()]/.test(url.href)) return "";
+	if (isPrivateOrLocalHost(url.hostname)) return "";
+	if (/[\s<>"'\\()[\]`]/.test(url.href)) return "";
 	return url.href;
 }
 
@@ -113,16 +215,24 @@ function noteLayer(record: Record<string, unknown>, key: string): string[] {
 
 export function normalizeFragrance(raw: unknown): Fragrance | null {
 	if (!isRecord(raw)) return null;
-	const name = pickString(raw, ["Name", "name", "perfume_name", "fragrance_name"], 200);
+	const name = pickString(raw, ["Name", "name", "Perfume", "perfume_name", "fragrance_name"], 200);
 	const brand = pickString(raw, ["Brand", "brand", "brand_name"], 200);
 	if (!name || !brand) return null;
 
-	const accords = asStringList(raw["Main Accords"] ?? raw.main_accords ?? raw.accords);
+	const rawAccords = asStringList(raw["Main Accords"] ?? raw.main_accords ?? raw.accords);
+	const accords = rawAccords.length ? rawAccords : collectNumberedAccords(raw);
 	const accordPercents: Record<string, string> = {};
 	const percents = raw["Main Accords Percentage"] ?? raw.accordPercents;
 	if (isRecord(percents)) {
+		const lowered = new Map<string, string>();
+		for (const [k, v] of Object.entries(percents)) {
+			const val = asString(v, 20);
+			if (val) lowered.set(clip(k, 80).toLowerCase(), val);
+		}
 		for (const accord of accords) {
-			const percent = asString(percents[accord], 20);
+			if (FORBIDDEN_KEYS.has(accord)) continue;
+			const direct = Object.prototype.hasOwnProperty.call(percents, accord) ? asString(percents[accord], 20) : "";
+			const percent = direct || lowered.get(accord.toLowerCase()) || "";
 			if (percent) accordPercents[accord] = percent;
 		}
 	}
@@ -130,13 +240,22 @@ export function normalizeFragrance(raw: unknown): Fragrance | null {
 	const topNotes = noteLayer(raw, "Top");
 	const middleNotes = noteLayer(raw, "Middle");
 	const baseNotes = noteLayer(raw, "Base");
-	const generalNotes = asStringList(raw["General Notes"]);
-	const storedTop = asStringList(raw.topNotes);
+	const resolvedTop = topNotes.length
+		? topNotes
+		: asStringList(raw.topNotes ?? raw["Top Notes"] ?? raw.top_notes ?? raw.Top);
+	const resolvedMiddle = middleNotes.length
+		? middleNotes
+		: asStringList(raw.middleNotes ?? raw["Middle Notes"] ?? raw.middle_notes ?? raw.Middle);
+	const resolvedBase = baseNotes.length
+		? baseNotes
+		: asStringList(raw.baseNotes ?? raw["Base Notes"] ?? raw.base_notes ?? raw.Base);
+	const hasPyramid = resolvedTop.length > 0 || resolvedMiddle.length > 0 || resolvedBase.length > 0;
+	const resolvedGeneral = hasPyramid
+		? []
+		: asStringList(raw["General Notes"] ?? raw.generalNotes ?? raw.general_notes);
+
 	const seasons = asRankings(raw["Season Ranking"]);
 	const occasions = asRankings(raw["Occasion Ranking"]);
-	const resolvedTop = topNotes.length ? topNotes : storedTop.length ? storedTop : generalNotes;
-	const resolvedMiddle = middleNotes.length ? middleNotes : asStringList(raw.middleNotes);
-	const resolvedBase = baseNotes.length ? baseNotes : asStringList(raw.baseNotes);
 	const resolvedSeasons = seasons.length ? seasons : asRankings(raw.seasons);
 	const resolvedOccasions = occasions.length ? occasions : asRankings(raw.occasions);
 	const longevity = pickString(raw, ["Longevity", "longevity"], 40);
@@ -145,9 +264,9 @@ export function normalizeFragrance(raw: unknown): Fragrance | null {
 	return {
 		name,
 		brand,
-		year: pickString(raw, ["Year", "year", "release_year"], 20),
+		year: normalizeYear(pickString(raw, ["Year", "year", "Release Year", "release_year"], 20)),
 		gender: pickString(raw, ["Gender", "gender"], 40),
-		oilType: pickString(raw, ["OilType", "oilType", "oil_type", "concentration"], 40),
+		oilType: pickString(raw, ["OilType", "oilType", "oil_type", "Concentration", "concentration"], 40),
 		country: pickString(raw, ["Country", "country"], 80),
 		price: pickString(raw, ["Price", "price"], 40),
 		priceValue: pickString(raw, ["Price Value", "priceValue", "price_value"], 40),
@@ -155,7 +274,7 @@ export function normalizeFragrance(raw: unknown): Fragrance | null {
 		sillage,
 		popularity: pickString(raw, ["Popularity", "popularity"], 40),
 		confidence: pickString(raw, ["Confidence", "confidence"], 40),
-		rating: pickString(raw, ["rating", "Rating"], 20),
+		rating: normalizeRating(pickString(raw, ["rating", "Rating", "Rating Value", "rating_value"], 20)),
 		imageUrl: httpsUrl(raw["Image URL"] ?? raw.image_url ?? raw.imageUrl),
 		purchaseUrl: httpsUrl(raw["Purchase URL"] ?? raw.purchase_url ?? raw.purchaseUrl),
 		accords,
@@ -163,16 +282,51 @@ export function normalizeFragrance(raw: unknown): Fragrance | null {
 		topNotes: resolvedTop,
 		middleNotes: resolvedMiddle,
 		baseNotes: resolvedBase,
+		generalNotes: resolvedGeneral,
 		seasons: resolvedSeasons,
 		occasions: resolvedOccasions,
 		complete: resolvedSeasons.length > 0 || resolvedOccasions.length > 0 || longevity.length > 0 || sillage.length > 0,
 	};
 }
 
+/** Serialize an index compactly by omitting empty fields that `normalizeFragrance` reconstructs. */
+export function serializeIndex(index: Fragrance[]): string {
+	const compact = index.map((frag) => {
+		const row: Record<string, unknown> = { name: frag.name, brand: frag.brand };
+		if (frag.year) row.year = frag.year;
+		if (frag.gender) row.gender = frag.gender;
+		if (frag.oilType) row.oilType = frag.oilType;
+		if (frag.country) row.country = frag.country;
+		if (frag.price) row.price = frag.price;
+		if (frag.priceValue) row.priceValue = frag.priceValue;
+		if (frag.longevity) row.longevity = frag.longevity;
+		if (frag.sillage) row.sillage = frag.sillage;
+		if (frag.popularity) row.popularity = frag.popularity;
+		if (frag.confidence) row.confidence = frag.confidence;
+		if (frag.rating) row.rating = frag.rating;
+		if (frag.imageUrl) row.imageUrl = frag.imageUrl;
+		if (frag.purchaseUrl) row.purchaseUrl = frag.purchaseUrl;
+		if (frag.accords.length) row.accords = frag.accords;
+		if (Object.keys(frag.accordPercents).length) row.accordPercents = frag.accordPercents;
+		if (frag.topNotes.length) row.topNotes = frag.topNotes;
+		if (frag.middleNotes.length) row.middleNotes = frag.middleNotes;
+		if (frag.baseNotes.length) row.baseNotes = frag.baseNotes;
+		if (frag.generalNotes.length) row.generalNotes = frag.generalNotes;
+		if (frag.seasons.length) row.seasons = frag.seasons;
+		if (frag.occasions.length) row.occasions = frag.occasions;
+		return row;
+	});
+	return JSON.stringify(compact);
+}
+
 /** Fill fields missing from `primary` (usually an API result) with values from `fallback` (usually the local row). */
 export function mergeFragrance(primary: Fragrance, fallback: Fragrance): Fragrance {
 	const text = (a: string, b: string) => a || b;
 	const list = <T>(a: T[], b: T[]) => (a.length ? a : b);
+	const topNotes = list(primary.topNotes, fallback.topNotes);
+	const middleNotes = list(primary.middleNotes, fallback.middleNotes);
+	const baseNotes = list(primary.baseNotes, fallback.baseNotes);
+	const hasPyramid = topNotes.length > 0 || middleNotes.length > 0 || baseNotes.length > 0;
 	return {
 		name: text(primary.name, fallback.name),
 		brand: text(primary.brand, fallback.brand),
@@ -191,9 +345,10 @@ export function mergeFragrance(primary: Fragrance, fallback: Fragrance): Fragran
 		purchaseUrl: text(primary.purchaseUrl, fallback.purchaseUrl),
 		accords: list(primary.accords, fallback.accords),
 		accordPercents: Object.keys(primary.accordPercents).length ? primary.accordPercents : fallback.accordPercents,
-		topNotes: list(primary.topNotes, fallback.topNotes),
-		middleNotes: list(primary.middleNotes, fallback.middleNotes),
-		baseNotes: list(primary.baseNotes, fallback.baseNotes),
+		topNotes,
+		middleNotes,
+		baseNotes,
+		generalNotes: hasPyramid ? [] : list(primary.generalNotes, fallback.generalNotes),
 		seasons: list(primary.seasons, fallback.seasons),
 		occasions: list(primary.occasions, fallback.occasions),
 		complete: primary.complete || fallback.complete,
@@ -243,29 +398,62 @@ export function searchKey(value: string): string {
 }
 
 /** Precompute one search key per index row. */
-export function buildSearchKeys(index: Fragrance[]): string[] {
-	return index.map((entry) => searchKey(`${entry.name} ${entry.brand}`));
+export function buildSearchKeys(index: Fragrance[]): SearchKey[] {
+	return index.map((entry) => {
+		const name = searchKey(entry.name);
+		const brand = searchKey(entry.brand);
+		const text = brand && name ? `${brand}${name.slice(1)}` : name || brand;
+		return { name, brand, text };
+	});
 }
 
-/** Substring match first, then trigram overlap. Keys must come from `buildSearchKeys`. */
-export function localSearch(index: Fragrance[], keys: string[], query: string, limit = 12): Fragrance[] {
+/**
+ * Rank local fragrances by exact/prefix/token match, trigram recall, and brevity.
+ * Keys must come from `buildSearchKeys`.
+ */
+export function localSearch(index: Fragrance[], keys: SearchKey[], query: string, limit = 12): Fragrance[] {
 	const q = searchKey(query);
 	const core = q.trim();
 	if (core.length < 2) return [];
+	const prefix = ` ${core}`;
+	const tokens = core.split(" ");
+	const tokenWords = tokens.map((token) => ` ${token} `);
+	const tokenPrefixes = tokens.map((token) => ` ${token}`);
 	const grams = new Set<string>();
 	for (let i = 0; i < q.length - 2; i++) grams.add(q.slice(i, i + 3));
 	const gramList = [...grams];
+
 	const scored: { entry: Fragrance; score: number }[] = [];
 	for (let i = 0; i < index.length; i++) {
 		const key = keys[i];
 		const entry = index[i];
-		if (!key || !entry) continue;
+		if (!key || !key.text || !entry) continue;
+		const { name, brand, text } = key;
+
+		let matchBonus = 0;
+		if (name === q || text === q || (name && brand && `${name}${brand.slice(1)}` === q)) {
+			matchBonus = 4;
+		} else if (name.startsWith(prefix) || text.startsWith(prefix)) {
+			matchBonus = 2.6;
+		} else if (brand === q) {
+			matchBonus = 2.4;
+		} else if (text.includes(q)) {
+			matchBonus = 2.1;
+		} else if (text.includes(core)) {
+			matchBonus = 1.6;
+		} else if (tokens.length > 1 && tokenPrefixes.every((part) => text.includes(part))) {
+			matchBonus = tokenWords.every((word) => text.includes(word)) ? 1.9 : 1.3;
+		}
+
 		let hits = 0;
-		for (const gram of gramList) if (key.includes(gram)) hits++;
-		const fuzzy = gramList.length ? hits / gramList.length : 0;
-		const exact = key.includes(core) ? 1 : 0;
-		const score = exact + fuzzy;
-		if (exact || fuzzy >= 0.3) scored.push({ entry, score });
+		for (const gram of gramList) if (text.includes(gram)) hits++;
+		const recall = gramList.length ? hits / gramList.length : 0;
+		if (matchBonus === 0 && recall < 0.35) continue;
+
+		const candidateLen = Math.max(core.length, text.length - 2);
+		const brevity = core.length / candidateLen;
+		const score = matchBonus + recall + brevity * 0.5;
+		scored.push({ entry, score });
 	}
 	return scored
 		.sort((a, b) => b.score - a.score)
@@ -287,7 +475,7 @@ function yamlQuote(value: string): string {
 }
 
 function yamlScalar(value: string): string {
-	if (/^-?\d+(\.\d+)?$/.test(value)) return value;
+	if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) return value;
 	return yamlQuote(value);
 }
 
@@ -327,9 +515,13 @@ function rankingText(ranks: Rank[]): string {
 	return ranks.map((rank) => `${capitalize(rank.name)} (${rank.score.toFixed(2)})`).join(", ");
 }
 
+function allNotesOf(frag: Fragrance): string[] {
+	return uniqueStrings([...frag.topNotes, ...frag.middleNotes, ...frag.baseNotes, ...frag.generalNotes]);
+}
+
 /** Raw (unescaped) values for every text token. */
 function rawTemplateValues(frag: Fragrance): Record<string, string> {
-	const allNotes = [...frag.topNotes, ...frag.middleNotes, ...frag.baseNotes];
+	const allNotes = allNotesOf(frag);
 	const seasons = sortedRanks(frag.seasons);
 	const occasions = sortedRanks(frag.occasions);
 	return {
@@ -365,7 +557,7 @@ function listTemplateValues(frag: Fragrance): Record<string, string> {
 		"{{top_notes_list}}": yamlList(frag.topNotes),
 		"{{middle_notes_list}}": yamlList(frag.middleNotes),
 		"{{base_notes_list}}": yamlList(frag.baseNotes),
-		"{{all_notes_list}}": yamlList([...frag.topNotes, ...frag.middleNotes, ...frag.baseNotes]),
+		"{{all_notes_list}}": yamlList(allNotesOf(frag)),
 	};
 }
 
@@ -394,13 +586,16 @@ export function bodyVars(frag: Fragrance): Record<string, string> {
 const FRONTMATTER = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 
 function fill(text: string, vars: Record<string, string>): string {
-	return text.replace(/\{\{[a-z_]+\}\}/g, (token) => vars[token] ?? token);
+	return text.replace(/\{\{[a-z_]+\}\}/g, (token) => (
+		Object.prototype.hasOwnProperty.call(vars, token) ? (vars[token] ?? token) : token
+	));
 }
 
 export function renderTemplate(template: string, frag: Fragrance): string {
-	const match = FRONTMATTER.exec(template);
+	const clean = template.startsWith("\uFEFF") ? template.slice(1) : template;
+	const match = FRONTMATTER.exec(clean);
 	const head = match ? match[0] : "";
-	const body = template.slice(head.length);
+	const body = clean.slice(head.length);
 	return fill(head, frontmatterVars(frag)) + fill(body, bodyVars(frag));
 }
 
@@ -413,7 +608,7 @@ function priceText(price: string): string {
 export function buildDefaultNote(frag: Fragrance): string {
 	const seasons = sortedRanks(frag.seasons);
 	const occasions = sortedRanks(frag.occasions);
-	const allNotes = [...frag.topNotes, ...frag.middleNotes, ...frag.baseNotes];
+	const allNotes = allNotesOf(frag);
 	const frontmatter = [
 		"---",
 		`name: ${yamlQuote(frag.name)}`,
@@ -462,13 +657,14 @@ export function buildDefaultNote(frag: Fragrance): string {
 		body.push("");
 	}
 
-	if (frag.topNotes.length || frag.middleNotes.length || frag.baseNotes.length) {
+	if (frag.topNotes.length || frag.middleNotes.length || frag.baseNotes.length || frag.generalNotes.length) {
 		body.push("## Note pyramid");
 		body.push("| Layer | Notes |");
 		body.push("| --- | --- |");
 		if (frag.topNotes.length) body.push(`| Top | ${frag.topNotes.map(tableCell).join(", ")} |`);
 		if (frag.middleNotes.length) body.push(`| Middle | ${frag.middleNotes.map(tableCell).join(", ")} |`);
 		if (frag.baseNotes.length) body.push(`| Base | ${frag.baseNotes.map(tableCell).join(", ")} |`);
+		if (frag.generalNotes.length) body.push(`| Notes | ${frag.generalNotes.map(tableCell).join(", ")} |`);
 		body.push("");
 	}
 
@@ -487,13 +683,15 @@ export function buildDefaultNote(frag: Fragrance): string {
 	if (seasons.length || occasions.length) {
 		body.push("## When to wear");
 		if (seasons.length) {
+			const seasonMax = Math.max(3, ...seasons.map((season) => season.score));
 			body.push("**Seasons**");
-			for (const season of seasons) body.push(`- ${markdownText(capitalize(season.name))}: ${bar(season.score, 3)} *(${season.score.toFixed(2)})*`);
+			for (const season of seasons) body.push(`- ${markdownText(capitalize(season.name))}: ${bar(season.score, seasonMax)} *(${season.score.toFixed(2)})*`);
 			body.push("");
 		}
 		if (occasions.length) {
+			const occasionMax = Math.max(3, ...occasions.map((occasion) => occasion.score));
 			body.push("**Occasions**");
-			for (const occasion of occasions) body.push(`- ${markdownText(capitalize(occasion.name))}: ${bar(occasion.score, 3)} *(${occasion.score.toFixed(2)})*`);
+			for (const occasion of occasions) body.push(`- ${markdownText(capitalize(occasion.name))}: ${bar(occasion.score, occasionMax)} *(${occasion.score.toFixed(2)})*`);
 			body.push("");
 		}
 	}
@@ -520,12 +718,15 @@ export function formatFileName(format: string, frag: Fragrance): string {
 		return frag.year;
 	});
 	const cleaned = raw
-		.replace(/[\\/:*?"<>|#^[\]\n\r]/g, "-")
+		// eslint-disable-next-line no-control-regex -- stripping control characters from user filename formats.
+		.replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g, " ")
+		.replace(/[\\/:*?"<>|#^[\]]/g, "-")
 		.replace(/\s+/g, " ")
-		.trim()
-		.replace(/^\.+/, "")
+		.replace(/^[.\s]+/, "")
+		.replace(/[.\s]+$/, "")
 		.slice(0, 120)
-		.trim();
+		.replace(/[.\s]+$/, "");
 	if (!cleaned || cleaned === "." || cleaned === "..") return "Untitled fragrance";
+	if (WINDOWS_RESERVED.test(cleaned)) return `_${cleaned}`;
 	return cleaned;
 }
