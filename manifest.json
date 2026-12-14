@@ -1,7 +1,7 @@
 {
 	"id": "fragrance-db",
 	"name": "Fragrance DB",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"minAppVersion": "1.4.0",
 	"description": "Search fragrances, find similar scents, look up barcodes, and save notes from a local dataset or optional online APIs.",
 	"author": "soup8732",

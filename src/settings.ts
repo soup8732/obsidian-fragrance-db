@@ -120,7 +120,7 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 
 	private refresh(): void {
 		if (requireApiVersion("1.13.0")) this.update();
-		else this.display();
+		else this.renderLegacy();
 	}
 
 	private indexStatusSummary(): string {
@@ -368,6 +368,10 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 
 	/** Fallback renderer for Obsidian versions prior to 1.13.0. */
 	display() {
+		this.renderLegacy();
+	}
+
+	private renderLegacy() {
 		const { containerEl } = this;
 		containerEl.empty();
 

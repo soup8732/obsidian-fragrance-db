@@ -134,31 +134,32 @@ export default class FragranceDBPlugin extends Plugin {
 	}
 
 	private async migrateLegacyApiKeys(): Promise<void> {
-		if (!requireApiVersion("1.11.4")) return;
-		let changed = false;
-		if (this.settings.apiKey.trim()) {
-			const secretId = this.settings.apiKeySecret.trim() || DEFAULT_SECRET_ID;
-			try {
-				this.app.secretStorage.setSecret(secretId, this.settings.apiKey.trim());
-				this.settings.apiKeySecret = secretId;
-				this.settings.apiKey = "";
-				changed = true;
-			} catch {
-				// Keep legacy key available if OS secret storage is unavailable.
+		if (requireApiVersion("1.11.4")) {
+			let changed = false;
+			if (this.settings.apiKey.trim()) {
+				const secretId = this.settings.apiKeySecret.trim() || DEFAULT_SECRET_ID;
+				try {
+					this.app.secretStorage.setSecret(secretId, this.settings.apiKey.trim());
+					this.settings.apiKeySecret = secretId;
+					this.settings.apiKey = "";
+					changed = true;
+				} catch {
+					// Keep legacy key available if OS secret storage is unavailable.
+				}
 			}
-		}
-		if (this.settings.rapidApiKey.trim()) {
-			const secretId = this.settings.rapidApiKeySecret.trim() || DEFAULT_RAPIDAPI_SECRET_ID;
-			try {
-				this.app.secretStorage.setSecret(secretId, this.settings.rapidApiKey.trim());
-				this.settings.rapidApiKeySecret = secretId;
-				this.settings.rapidApiKey = "";
-				changed = true;
-			} catch {
-				// Keep legacy key available if OS secret storage is unavailable.
+			if (this.settings.rapidApiKey.trim()) {
+				const secretId = this.settings.rapidApiKeySecret.trim() || DEFAULT_RAPIDAPI_SECRET_ID;
+				try {
+					this.app.secretStorage.setSecret(secretId, this.settings.rapidApiKey.trim());
+					this.settings.rapidApiKeySecret = secretId;
+					this.settings.rapidApiKey = "";
+					changed = true;
+				} catch {
+					// Keep legacy key available if OS secret storage is unavailable.
+				}
 			}
+			if (changed) await this.saveSettings();
 		}
-		if (changed) await this.saveSettings();
 	}
 
 	setLocalIndex(index: Fragrance[]) {

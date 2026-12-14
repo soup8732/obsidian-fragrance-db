@@ -1,6 +1,6 @@
 {
 	"name": "fragrance-db",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Search fragrances and save notes to build and track a fragrance collection in an Obsidian vault.",
 	"main": "main.js",
 	"type": "module",
