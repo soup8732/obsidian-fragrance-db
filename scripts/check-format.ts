@@ -10,8 +10,15 @@ import {
 	markdownText,
 	MAX_PASTE_CHARS,
 	mergeFragrance,
+	normalizeFragellaSimilar,
 	normalizeFragrance,
 	normalizeIndex,
+	normalizeOpenBeautyFactsProduct,
+	normalizeRapidApiDupes,
+	normalizeRapidApiPerfume,
+	normalizeScentoMatch,
+	normalizeScentoNeighbours,
+	normalizeScentoPortrait,
 	parseIndex,
 	renderTemplate,
 	serializeIndex,
@@ -218,6 +225,151 @@ assert.ok(highScale);
 const highScaleNote = buildDefaultNote(highScale);
 assert.ok(highScaleNote.includes("Winter: █████ *(10.00)*"));
 assert.ok(highScaleNote.includes("Summer: █░░░░ *(2.00)*"));
+
+// Multi-format parseIndex: CSV (Kaggle), pipe-delimited CSV (FragDB), and JSONL.
+const kaggleCsv = [
+	'Perfume,Brand,Year,"Rating Value",Top,Middle,Base,mainaccord1,mainaccord2',
+	'"Sauvage",Dior,2015,"4,20","Calabrian bergamot, Pepper","Lavender, Pink Pepper","Ambroxan, Cedar",fresh spicy,amber',
+].join("\n");
+const fromCsv = parseIndex(kaggleCsv, { pasted: true });
+assert.equal(fromCsv.length, 1);
+assert.equal(fromCsv[0]?.name, "Sauvage");
+assert.equal(fromCsv[0]?.rating, "4.20");
+assert.deepEqual(fromCsv[0]?.topNotes, ["Calabrian bergamot", "Pepper"]);
+assert.deepEqual(fromCsv[0]?.accords, ["fresh spicy", "amber"]);
+
+const fragDbPsv = [
+	"pid|brand|name|year|gender|main_photo|accords|description|rating|price_value|longevity|sillage|season|time_of_day",
+	'485|Dolce&Gabbana;b72|Light Blue|2001|gender_for_women|https://cdn.example.com/485.jpg|a24:100;a91:75|<p>Light Blue. Top notes are Sicilian Lemon, Apple and Cedar; middle notes are Bamboo and Jasmine; base notes are Cedar and Musk.</p>|3.86;36764|price_ok:4100:49.0;price_good_value:1700:20.0|longevity_weak:3200:24.0;longevity_moderate:6600:49.0|sillage_moderate:7100:55.0|season_summer:16800:100.0;season_winter:1800:10.94|season_day:15900:94.41',
+].join("\n");
+const fromFragDb = parseIndex(fragDbPsv, { pasted: true });
+assert.equal(fromFragDb.length, 1);
+assert.equal(fromFragDb[0]?.brand, "Dolce&Gabbana");
+assert.equal(fromFragDb[0]?.gender, "women");
+assert.equal(fromFragDb[0]?.rating, "3.86");
+assert.equal(fromFragDb[0]?.longevity, "Moderate");
+assert.equal(fromFragDb[0]?.sillage, "Moderate");
+assert.equal(fromFragDb[0]?.priceValue, "Ok");
+assert.deepEqual(fromFragDb[0]?.accords, []); // opaque `a24` IDs are ignored
+assert.deepEqual(fromFragDb[0]?.topNotes, ["Sicilian Lemon", "Apple", "Cedar"]);
+assert.deepEqual(fromFragDb[0]?.middleNotes, ["Bamboo", "Jasmine"]);
+assert.deepEqual(fromFragDb[0]?.baseNotes, ["Cedar", "Musk"]);
+assert.equal(fromFragDb[0]?.seasons[0]?.name, "summer");
+assert.equal(fromFragDb[0]?.occasions[0]?.name, "day");
+assert.equal(fromFragDb[0]?.complete, true);
+
+const jsonl = '{"name":"Aventus","brand":"Creed","year":"2010"}\n{"name":"Layton","brand":"Parfums de Marly"}\n';
+const fromJsonl = parseIndex(jsonl, { pasted: true });
+assert.equal(fromJsonl.length, 2);
+
+// Provider normalizers: Scento, RapidAPI FragranceFinder, Fragella similar, and Open Beauty Facts.
+const scentoMatch = normalizeScentoMatch({
+	kind: "perfume",
+	name: "Layton",
+	house: "Parfums de Marly",
+	family: "Wood & Root",
+	page: "https://www.scento.com/perfumes/layton-parfums-de-marly",
+});
+assert.ok(scentoMatch);
+assert.equal(scentoMatch.providerRef, "layton-parfums-de-marly");
+assert.equal(scentoMatch.fragrance.complete, false);
+
+const scentoPortrait = normalizeScentoPortrait({
+	detail: {
+		name: "Layton",
+		house: "Parfums de Marly",
+		concentration: "eau de parfum",
+		family: "Wood & Root",
+		character_words: ["sweet", "warm"],
+		pyramid: { top: ["Apple", "Bergamot"], heart: ["Lavender"], base: ["Vanilla"] },
+		wears: { seasons: ["autumn", "winter"], hours: ["evening"] },
+	},
+});
+assert.ok(scentoPortrait);
+assert.equal(scentoPortrait.complete, true);
+assert.deepEqual(scentoPortrait.topNotes, ["Apple", "Bergamot"]);
+assert.deepEqual(scentoPortrait.middleNotes, ["Lavender"]);
+assert.equal(scentoPortrait.seasons.length, 2);
+
+const scentoNeigh = normalizeScentoNeighbours({
+	detail: {
+		neighbours: [{
+			name: "Detour Noir",
+			house: "Al Haramain",
+			family: "Wood & Root",
+			shared: ["Bergamot", "Vanilla"],
+			page: "https://www.scento.com/perfumes",
+		}],
+	},
+});
+assert.equal(scentoNeigh.length, 1);
+assert.equal(scentoNeigh[0]?.fragrance.name, "Detour Noir");
+assert.ok(scentoNeigh[0]?.similarityNote?.includes("Bergamot"));
+
+const rapidSearch = normalizeRapidApiPerfume({
+	id: "pf_Kxbu0anrZjOHTJ",
+	name: "Aventus",
+	brand: "Creed",
+	gender: "men",
+	family: "Chypre Fruity",
+	year: 2010,
+	image_url: "https://cdn.example.com/aventus.jpg",
+});
+assert.ok(rapidSearch);
+assert.equal(rapidSearch.providerRef, "pf_Kxbu0anrZjOHTJ");
+assert.equal(rapidSearch.fragrance.year, "2010");
+
+const rapidDetail = normalizeRapidApiPerfume({
+	id: "pf_Kxbu0anrZjOHTJ",
+	name: "Aventus",
+	brand: "Creed",
+	accords: ["fruity", "woody"],
+	notes: { top: ["Pineapple"], heart: ["Birch"], base: ["Oakmoss"] },
+}, true);
+assert.ok(rapidDetail);
+assert.equal(rapidDetail.fragrance.complete, true);
+assert.deepEqual(rapidDetail.fragrance.middleNotes, ["Birch"]);
+
+const rapidDupes = normalizeRapidApiDupes({
+	dupes: [{
+		id: "pf_dupe1",
+		name: "Club de Nuit Intense Man",
+		brand: "Armaf",
+		score: 87.5,
+		label: "dupe",
+		budget: true,
+		reasons: ["Same dry-down: birch and musk"],
+	}],
+});
+assert.equal(rapidDupes.length, 1);
+assert.equal(rapidDupes[0]?.similarityScore, 88);
+assert.ok(rapidDupes[0]?.similarityNote?.includes("dupe · budget"));
+
+const fragellaSimilar = normalizeFragellaSimilar({
+	similar_to: "Dior Sauvage",
+	similar_fragrances: [{ Name: "Prada Luna Rossa Carbon", Brand: "Prada", SimilarityScore: 0.8912 }],
+});
+assert.equal(fragellaSimilar.length, 1);
+assert.equal(fragellaSimilar[0]?.similarityScore, 89);
+
+const obf = normalizeOpenBeautyFactsProduct({
+	code: "3348901321129",
+	product_name: "Sauvage",
+	brands: "Dior, Parfums Christian Dior",
+	categories_tags: ["en:perfumes", "en:eau-de-toilette", "en:Men's perfumes"],
+	allergens_tags: ["en:citral", "en:linalool", "en:limonene"],
+	image_front_url: "https://images.openbeautyfacts.org/sauvage.jpg",
+});
+assert.ok(obf);
+assert.equal(obf.brand, "Dior");
+assert.equal(obf.oilType, "Eau de Toilette");
+assert.equal(obf.gender, "men");
+assert.equal(obf.barcode, "3348901321129");
+assert.deepEqual(obf.allergens, ["citral", "linalool", "limonene"]);
+const obfNote = buildDefaultNote(obf);
+assert.ok(obfNote.includes('barcode: "3348901321129"'));
+assert.ok(obfNote.includes('allergens: ["citral", "linalool", "limonene"]'));
+assert.ok(obfNote.includes("## Bottle & allergens"));
 
 // `complete` means Fragella-only details are present.
 const lean = normalizeFragrance({ perfume_name: "Bleu", brand_name: "Chanel", main_accords: "citrus, woody" });

@@ -9,15 +9,22 @@ import {
 	normalizePath,
 	requireApiVersion,
 } from "obsidian";
+import { type ProviderId, isProviderId } from "./api";
 import { clip, vaultRelativePath } from "./format";
 import { IndexBuilderModal } from "./modals";
 import type FragranceDBPlugin from "./main";
 
 export interface FragranceDBSettings {
-	/** Legacy plaintext key for Obsidian < 1.11.4; migrated to SecretStorage on 1.11.4+. */
+	/** Active online API provider when search mode allows network calls. */
+	apiProvider: ProviderId;
+	/** Legacy plaintext Fragella key for Obsidian < 1.11.4; migrated to SecretStorage on 1.11.4+. */
 	apiKey: string;
-	/** Secret ID in Obsidian SecretStorage (1.11.4+). Never stores the raw key. */
+	/** Secret ID in Obsidian SecretStorage (1.11.4+) for Fragella. Never stores the raw key. */
 	apiKeySecret: string;
+	/** Legacy plaintext RapidAPI key for Obsidian < 1.11.4; migrated to SecretStorage on 1.11.4+. */
+	rapidApiKey: string;
+	/** Secret ID in Obsidian SecretStorage (1.11.4+) for RapidAPI FragranceFinder. */
+	rapidApiKeySecret: string;
 	outputFolder: string;
 	templatePath: string;
 	fileNameFormat: string;
@@ -28,8 +35,11 @@ export interface FragranceDBSettings {
 }
 
 export const DEFAULT_SETTINGS: FragranceDBSettings = {
+	apiProvider: "fragella",
 	apiKey: "",
 	apiKeySecret: "",
+	rapidApiKey: "",
+	rapidApiKeySecret: "",
 	outputFolder: "Fragrances",
 	templatePath: "",
 	fileNameFormat: "{{brand}} - {{name}}",
@@ -41,6 +51,7 @@ export const DEFAULT_SETTINGS: FragranceDBSettings = {
 
 export const MAX_INDEX_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_SECRET_ID = "fragella-api-key";
+export const DEFAULT_RAPIDAPI_SECRET_ID = "rapidapi-fragrance-key";
 
 export type IndexStatus = "none" | "loaded" | "missing" | "bad-path" | "too-large" | "invalid";
 
@@ -51,6 +62,13 @@ export const INDEX_STATUS_TEXT: Record<IndexStatus, string> = {
 	"bad-path": "The index path must be a .json file inside the vault.",
 	"too-large": "The index is larger than 20 MB and was not loaded.",
 	invalid: "Couldn't read the index. Check that it is a JSON array of fragrances.",
+};
+
+const PROVIDER_OPTIONS: Record<ProviderId, string> = {
+	fragella: "Fragella (API key, 100k+ catalog)",
+	scento: "Scento (free, no key, ~1,600 catalog)",
+	rapidapi: "RapidAPI — FragranceFinder (API key, 84k+ & dupes)",
+	"open-beauty-facts": "Open Beauty Facts (free, no key, barcodes & allergens)",
 };
 
 /** Validate a user path (no absolute or parent segments), then normalize it for Obsidian. */
@@ -90,7 +108,7 @@ function templateDescription(): DocumentFragment {
 	return createFragment((frag) => {
 		frag.append(
 			"Optional vault path to a Markdown template. In frontmatter, wrap text tokens in double quotes and leave list tokens unquoted (accords: {{accords_list}}). ",
-			"Supports {{name}}, {{brand}}, {{year}}, {{oil_type}}, {{gender}}, {{country}}, {{price}}, {{price_value}}, {{longevity}}, {{sillage}}, {{rating}}, {{popularity}}, {{confidence}}, {{accords}}, {{top_notes}}, {{middle_notes}}, {{base_notes}}, {{all_notes}}, {{best_season}}, {{best_occasion}}, {{season_ranking}}, {{occasion_ranking}}, {{image}}, {{purchase_url}}, plus *_list variants.",
+			"Supports {{name}}, {{brand}}, {{year}}, {{oil_type}}, {{gender}}, {{country}}, {{price}}, {{price_value}}, {{longevity}}, {{sillage}}, {{rating}}, {{popularity}}, {{confidence}}, {{accords}}, {{top_notes}}, {{middle_notes}}, {{base_notes}}, {{all_notes}}, {{allergens}}, {{barcode}}, {{best_season}}, {{best_occasion}}, {{season_ranking}}, {{occasion_ranking}}, {{image}}, {{purchase_url}}, plus *_list variants.",
 		);
 	});
 }
@@ -111,10 +129,10 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 			: "No index loaded.";
 	}
 
-	private apiKeyDescription(): string {
+	private keyStorageDesc(host: string): string {
 		return requireApiVersion("1.11.4")
-			? "Optional. Stored in Obsidian secret storage (OS keychain), not in data.json, and sent only to api.fragella.com. Leave blank to stay offline."
-			: "Optional. From the Fragella developer dashboard. Stored locally in data.json and sent only to api.fragella.com. Leave blank to stay offline.";
+			? `Optional. Stored in Obsidian secret storage (OS keychain), not in data.json, and sent only to ${host}.`
+			: `Optional. Stored locally in data.json and sent only to ${host}.`;
 	}
 
 	private renderLocalIndexSetting(setting: Setting): void {
@@ -141,7 +159,7 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 			}));
 	}
 
-	private renderApiKeySetting(setting: Setting): void {
+	private renderFragellaKeySetting(setting: Setting): void {
 		if (requireApiVersion("1.11.4")) {
 			setting
 				.addComponent((el) => new SecretComponent(this.app, el)
@@ -168,6 +186,29 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 			.addButton((button) => button.setButtonText("Check usage").onClick(() => void this.plugin.showUsage()));
 	}
 
+	private renderRapidApiKeySetting(setting: Setting): void {
+		if (requireApiVersion("1.11.4")) {
+			setting.addComponent((el) => new SecretComponent(this.app, el)
+				.setValue(this.plugin.settings.rapidApiKeySecret)
+				.onChange(async (value) => {
+					this.plugin.settings.rapidApiKeySecret = clip(value ?? "", 120);
+					this.plugin.settings.rapidApiKey = "";
+					await this.plugin.saveSettings();
+				}));
+			return;
+		}
+		setting.addText((text) => {
+			text.inputEl.type = "password";
+			text.inputEl.autocomplete = "off";
+			text.setPlaceholder("RapidAPI key")
+				.setValue(this.plugin.settings.rapidApiKey)
+				.onChange(async (value) => {
+					this.plugin.settings.rapidApiKey = clip(value, 256).replace(/\s/g, "");
+					await this.plugin.saveSettings();
+				});
+		});
+	}
+
 	override getControlValue(key: string): unknown {
 		return this.plugin.settings[key as keyof FragranceDBSettings];
 	}
@@ -177,6 +218,11 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 			case "searchMode":
 				if (value === "local" || value === "api" || value === "local-then-api") {
 					this.plugin.settings.searchMode = value;
+				}
+				break;
+			case "apiProvider":
+				if (isProviderId(value)) {
+					this.plugin.settings.apiProvider = value;
 				}
 				break;
 			case "outputFolder":
@@ -207,7 +253,7 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: "Search mode",
-						desc: "Local search reads the index in your vault. API search sends the query to Fragella. Local, then API searches the index and uses Fragella when a note needs full details or nothing matches locally.",
+						desc: "Local search reads the index in your vault. API search calls the selected online provider. Local, then API searches the index first and uses the online provider when a note needs details or nothing matches locally.",
 						control: {
 							type: "dropdown",
 							key: "searchMode",
@@ -235,7 +281,7 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 					},
 					{
 						name: "Build local index",
-						desc: "Import a JSON dataset so search does not call the API.",
+						desc: "Import a JSON, JSONL, or CSV dataset (Kaggle Fragrantica, Kaggle Parfumo, FragDB, or Fragella) so search stays on this device.",
 						render: (setting) => {
 							setting.addButton((button) => button.setButtonText("Open index builder").onClick(() => {
 								new IndexBuilderModal(this.app, this.plugin, () => this.refresh()).open();
@@ -246,12 +292,27 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 			},
 			{
 				type: "group",
-				heading: "Fragella API",
+				heading: "Online providers",
 				items: [
 					{
-						name: "API key",
-						desc: this.apiKeyDescription(),
-						render: (setting) => this.renderApiKeySetting(setting),
+						name: "API provider",
+						desc: "Service used for online search and finding similar fragrances. Scento and Open Beauty Facts require no API key.",
+						control: {
+							type: "dropdown",
+							key: "apiProvider",
+							defaultValue: DEFAULT_SETTINGS.apiProvider,
+							options: PROVIDER_OPTIONS,
+						},
+					},
+					{
+						name: "Fragella API key",
+						desc: this.keyStorageDesc("api.fragella.com"),
+						render: (setting) => this.renderFragellaKeySetting(setting),
+					},
+					{
+						name: "RapidAPI key (FragranceFinder)",
+						desc: this.keyStorageDesc("fragrancefinder-api.p.rapidapi.com"),
+						render: (setting) => this.renderRapidApiKeySetting(setting),
 					},
 				],
 			},
@@ -312,7 +373,7 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Search mode")
-			.setDesc("Local search reads the index in your vault. API search sends the query to Fragella. Local, then API searches the index and uses Fragella when a note needs full details or nothing matches locally.")
+			.setDesc("Local search reads the index in your vault. API search calls the selected online provider. Local, then API searches the index first and uses the online provider when a note needs details or nothing matches locally.")
 			.addDropdown((dropdown) => dropdown
 				.addOption("local-then-api", "Local, then API")
 				.addOption("local", "Local only")
@@ -338,17 +399,35 @@ export class FragranceDBSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Build local index")
-			.setDesc("Import a JSON dataset so search does not call the API.")
+			.setDesc("Import a JSON, JSONL, or CSV dataset (Kaggle Fragrantica, Kaggle Parfumo, FragDB, or Fragella) so search stays on this device.")
 			.addButton((button) => button.setButtonText("Open index builder").onClick(() => {
 				new IndexBuilderModal(this.app, this.plugin, () => this.refresh()).open();
 			}));
 
-		new Setting(containerEl).setName("Fragella API").setHeading();
+		new Setting(containerEl).setName("Online providers").setHeading();
 
-		this.renderApiKeySetting(
+		new Setting(containerEl)
+			.setName("API provider")
+			.setDesc("Service used for online search and finding similar fragrances. Scento and Open Beauty Facts require no API key.")
+			.addDropdown((dropdown) => {
+				for (const [id, label] of Object.entries(PROVIDER_OPTIONS)) dropdown.addOption(id, label);
+				dropdown.setValue(this.plugin.settings.apiProvider).onChange(async (value) => {
+					if (!isProviderId(value)) return;
+					this.plugin.settings.apiProvider = value;
+					await this.plugin.saveSettings();
+				});
+			});
+
+		this.renderFragellaKeySetting(
 			new Setting(containerEl)
-				.setName("API key")
-				.setDesc(this.apiKeyDescription()),
+				.setName("Fragella API key")
+				.setDesc(this.keyStorageDesc("api.fragella.com")),
+		);
+
+		this.renderRapidApiKeySetting(
+			new Setting(containerEl)
+				.setName("RapidAPI key (FragranceFinder)")
+				.setDesc(this.keyStorageDesc("fragrancefinder-api.p.rapidapi.com")),
 		);
 
 		new Setting(containerEl).setName("Notes").setHeading();

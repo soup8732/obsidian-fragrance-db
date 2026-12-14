@@ -29,6 +29,8 @@ export interface Fragrance {
 	middleNotes: string[];
 	baseNotes: string[];
 	generalNotes: string[];
+	allergens: string[];
+	barcode: string;
 	seasons: Rank[];
 	occasions: Rank[];
 	complete: boolean;
@@ -38,6 +40,16 @@ export interface SearchKey {
 	name: string;
 	brand: string;
 	text: string;
+}
+
+export interface ProviderResult {
+	fragrance: Fragrance;
+	/** Transient provider identifier used to fetch full details on selection (not saved to local index). */
+	providerRef?: string;
+	/** Similarity score (0–100) when returned from a similar/dupes endpoint. */
+	similarityScore?: number;
+	/** Short similarity label or explanation (e.g. "dupe · budget" or shared notes). */
+	similarityNote?: string;
 }
 
 const MAX_TEXT = 300;
@@ -121,7 +133,114 @@ function normalizeYear(value: string): string {
 }
 
 function normalizeRating(value: string): string {
-	return /^\d+,\d+$/.test(value) ? value.replace(",", ".") : value;
+	const head = value.includes(";") ? (value.split(";")[0] ?? "").trim() : value;
+	return /^\d+,\d+$/.test(head) ? head.replace(",", ".") : head;
+}
+
+function normalizeBrand(value: string): string {
+	return value.replace(/;b\d+$/i, "").trim();
+}
+
+function normalizeGender(value: string): string {
+	const low = value.toLowerCase();
+	if (low === "gender_for_women") return "women";
+	if (low === "gender_for_men") return "men";
+	if (low === "gender_for_women_and_men") return "unisex";
+	return value;
+}
+
+function normalizeBarcode(value: string): string {
+	const digits = value.replace(/\s+/g, "");
+	return /^\d{8,14}$/.test(digits) ? digits : "";
+}
+
+function parseAllergenList(value: unknown): string[] {
+	const raw = asStringList(value);
+	const cleaned = raw
+		.map((item) => clip(item.replace(/^[a-z]{2,3}:/i, "").replace(/-/g, " "), 80))
+		.filter(Boolean);
+	return uniqueStrings(cleaned);
+}
+
+/** Parse FragDB vote distributions like `longevity_moderate:6600:49.0;longevity_weak:3200:24.0`. */
+function parseFragDbVote(value: string, prefix: string): string {
+	if (!value.includes(":")) return value;
+	let bestLabel = "";
+	let bestScore = -1;
+	for (const part of value.split(";")) {
+		const segments = part.trim().split(":");
+		if (segments.length < 2) continue;
+		const rawLabel = segments[0] ?? "";
+		if (!rawLabel.toLowerCase().startsWith(prefix)) continue;
+		const score = Number(segments[segments.length - 1]);
+		if (!Number.isFinite(score) || score <= bestScore) continue;
+		bestScore = score;
+		bestLabel = rawLabel.slice(prefix.length).replace(/_/g, " ").trim();
+	}
+	return bestLabel ? capitalize(bestLabel) : value;
+}
+
+/** Parse FragDB season / time_of_day vote strings into Rank[]. */
+function parseFragDbRanks(value: unknown): Rank[] {
+	if (typeof value !== "string" || !value.includes(":")) return [];
+	const ranks: Rank[] = [];
+	for (const part of value.split(";")) {
+		const segments = part.trim().split(":");
+		if (segments.length < 2) continue;
+		const rawLabel = (segments[0] ?? "").replace(/^season_/i, "").replace(/_/g, " ").trim();
+		const score = Number(segments[segments.length - 1]);
+		if (!rawLabel || !Number.isFinite(score) || score <= 0) continue;
+		ranks.push({ name: clip(rawLabel, 40), score });
+		if (ranks.length >= 12) break;
+	}
+	return ranks;
+}
+
+/** Parse FragDB `accords` strings like `woody:100;amber:85` (ignoring opaque `a24` IDs). */
+function parseFragDbAccords(value: unknown): { accords: string[]; percents: Record<string, string> } {
+	if (typeof value !== "string" || !value.includes(":")) return { accords: [], percents: {} };
+	const accords: string[] = [];
+	const percents: Record<string, string> = {};
+	for (const part of value.split(/[;|]/)) {
+		const [rawName = "", rawPct = ""] = part.split(":");
+		const name = clip(rawName, 80);
+		if (!name || /^a\d+$/i.test(name) || FORBIDDEN_KEYS.has(name)) continue;
+		accords.push(name);
+		const pct = clip(rawPct, 20);
+		if (pct && /^\d+(?:\.\d+)?%?$/.test(pct)) {
+			percents[name] = pct.endsWith("%") ? pct : `${pct}%`;
+		}
+		if (accords.length >= MAX_LIST) break;
+	}
+	return { accords: uniqueStrings(accords), percents };
+}
+
+function splitNotePhrase(phrase: string): string[] {
+	const cleaned = phrase
+		.replace(/<[^>]+>/g, " ")
+		.replace(/&amp;/g, "&")
+		.replace(/&nbsp;/g, " ")
+		.replace(/\.$/, "");
+	return uniqueStrings(
+		cleaned
+			.split(/,|\band\b/i)
+			.map((item) => clip(item, 80))
+			.filter(Boolean),
+	).slice(0, MAX_LIST);
+}
+
+/** Fallback pyramid extraction from FragDB HTML descriptions when `notes_pyramid` only holds numeric IDs. */
+function parseDescriptionNotes(description: unknown): { top: string[]; middle: string[]; base: string[] } {
+	if (typeof description !== "string" || !description) return { top: [], middle: [], base: [] };
+	const text = description.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+	const topMatch = /Top notes?\s+(?:are|is)\s+([^;.]+)/i.exec(text);
+	const middleMatch = /(?:Middle|Heart) notes?\s+(?:are|is)\s+([^;.]+)/i.exec(text);
+	const baseMatch = /Base notes?\s+(?:are|is)\s+([^;.]+)/i.exec(text);
+	return {
+		top: topMatch?.[1] ? splitNotePhrase(topMatch[1]) : [],
+		middle: middleMatch?.[1] ? splitNotePhrase(middleMatch[1]) : [],
+		base: baseMatch?.[1] ? splitNotePhrase(baseMatch[1]) : [],
+	};
 }
 
 function asRankings(value: unknown): Rank[] {
@@ -216,12 +335,17 @@ function noteLayer(record: Record<string, unknown>, key: string): string[] {
 export function normalizeFragrance(raw: unknown): Fragrance | null {
 	if (!isRecord(raw)) return null;
 	const name = pickString(raw, ["Name", "name", "Perfume", "perfume_name", "fragrance_name"], 200);
-	const brand = pickString(raw, ["Brand", "brand", "brand_name"], 200);
+	const brand = normalizeBrand(pickString(raw, ["Brand", "brand", "brand_name", "house"], 200));
 	if (!name || !brand) return null;
 
-	const rawAccords = asStringList(raw["Main Accords"] ?? raw.main_accords ?? raw.accords);
+	const fragDbAccords = parseFragDbAccords(raw.accords);
+	const rawAccords = fragDbAccords.accords.length
+		? fragDbAccords.accords
+		: (typeof raw.accords === "string" && /^a\d+:/i.test(raw.accords.trim()))
+			? []
+			: asStringList(raw["Main Accords"] ?? raw.main_accords ?? raw.accords);
 	const accords = rawAccords.length ? rawAccords : collectNumberedAccords(raw);
-	const accordPercents: Record<string, string> = {};
+	const accordPercents: Record<string, string> = { ...fragDbAccords.percents };
 	const percents = raw["Main Accords Percentage"] ?? raw.accordPercents;
 	if (isRecord(percents)) {
 		const lowered = new Map<string, string>();
@@ -240,15 +364,21 @@ export function normalizeFragrance(raw: unknown): Fragrance | null {
 	const topNotes = noteLayer(raw, "Top");
 	const middleNotes = noteLayer(raw, "Middle");
 	const baseNotes = noteLayer(raw, "Base");
-	const resolvedTop = topNotes.length
+	let resolvedTop = topNotes.length
 		? topNotes
 		: asStringList(raw.topNotes ?? raw["Top Notes"] ?? raw.top_notes ?? raw.Top);
-	const resolvedMiddle = middleNotes.length
+	let resolvedMiddle = middleNotes.length
 		? middleNotes
 		: asStringList(raw.middleNotes ?? raw["Middle Notes"] ?? raw.middle_notes ?? raw.Middle);
-	const resolvedBase = baseNotes.length
+	let resolvedBase = baseNotes.length
 		? baseNotes
 		: asStringList(raw.baseNotes ?? raw["Base Notes"] ?? raw.base_notes ?? raw.Base);
+	if (!resolvedTop.length && !resolvedMiddle.length && !resolvedBase.length && typeof raw.description === "string") {
+		const fromDesc = parseDescriptionNotes(raw.description);
+		resolvedTop = fromDesc.top;
+		resolvedMiddle = fromDesc.middle;
+		resolvedBase = fromDesc.base;
+	}
 	const hasPyramid = resolvedTop.length > 0 || resolvedMiddle.length > 0 || resolvedBase.length > 0;
 	const resolvedGeneral = hasPyramid
 		? []
@@ -256,26 +386,37 @@ export function normalizeFragrance(raw: unknown): Fragrance | null {
 
 	const seasons = asRankings(raw["Season Ranking"]);
 	const occasions = asRankings(raw["Occasion Ranking"]);
-	const resolvedSeasons = seasons.length ? seasons : asRankings(raw.seasons);
-	const resolvedOccasions = occasions.length ? occasions : asRankings(raw.occasions);
-	const longevity = pickString(raw, ["Longevity", "longevity"], 40);
-	const sillage = pickString(raw, ["Sillage", "sillage"], 40);
+	const resolvedSeasons = seasons.length
+		? seasons
+		: asRankings(raw.seasons).length
+			? asRankings(raw.seasons)
+			: parseFragDbRanks(raw.season);
+	const resolvedOccasions = occasions.length
+		? occasions
+		: asRankings(raw.occasions).length
+			? asRankings(raw.occasions)
+			: parseFragDbRanks(raw.time_of_day);
+	const longevity = parseFragDbVote(pickString(raw, ["Longevity", "longevity"], 120), "longevity_").slice(0, 40);
+	const sillage = parseFragDbVote(pickString(raw, ["Sillage", "sillage"], 120), "sillage_").slice(0, 40);
+	const priceValue = parseFragDbVote(pickString(raw, ["Price Value", "priceValue", "price_value"], 120), "price_").slice(0, 40);
+	const allergens = parseAllergenList(raw.allergens ?? raw.allergens_tags);
+	const barcode = normalizeBarcode(pickString(raw, ["barcode", "code"], 30));
 
 	return {
 		name,
 		brand,
 		year: normalizeYear(pickString(raw, ["Year", "year", "Release Year", "release_year"], 20)),
-		gender: pickString(raw, ["Gender", "gender"], 40),
+		gender: normalizeGender(pickString(raw, ["Gender", "gender"], 40)),
 		oilType: pickString(raw, ["OilType", "oilType", "oil_type", "Concentration", "concentration"], 40),
 		country: pickString(raw, ["Country", "country"], 80),
 		price: pickString(raw, ["Price", "price"], 40),
-		priceValue: pickString(raw, ["Price Value", "priceValue", "price_value"], 40),
+		priceValue,
 		longevity,
 		sillage,
 		popularity: pickString(raw, ["Popularity", "popularity"], 40),
 		confidence: pickString(raw, ["Confidence", "confidence"], 40),
-		rating: normalizeRating(pickString(raw, ["rating", "Rating", "Rating Value", "rating_value"], 20)),
-		imageUrl: httpsUrl(raw["Image URL"] ?? raw.image_url ?? raw.imageUrl),
+		rating: normalizeRating(pickString(raw, ["rating", "Rating", "Rating Value", "rating_value"], 30)),
+		imageUrl: httpsUrl(raw["Image URL"] ?? raw.image_url ?? raw.imageUrl ?? raw.main_photo ?? raw.image_front_url),
 		purchaseUrl: httpsUrl(raw["Purchase URL"] ?? raw.purchase_url ?? raw.purchaseUrl),
 		accords,
 		accordPercents,
@@ -283,6 +424,8 @@ export function normalizeFragrance(raw: unknown): Fragrance | null {
 		middleNotes: resolvedMiddle,
 		baseNotes: resolvedBase,
 		generalNotes: resolvedGeneral,
+		allergens,
+		barcode,
 		seasons: resolvedSeasons,
 		occasions: resolvedOccasions,
 		complete: resolvedSeasons.length > 0 || resolvedOccasions.length > 0 || longevity.length > 0 || sillage.length > 0,
@@ -312,6 +455,8 @@ export function serializeIndex(index: Fragrance[]): string {
 		if (frag.middleNotes.length) row.middleNotes = frag.middleNotes;
 		if (frag.baseNotes.length) row.baseNotes = frag.baseNotes;
 		if (frag.generalNotes.length) row.generalNotes = frag.generalNotes;
+		if (frag.allergens.length) row.allergens = frag.allergens;
+		if (frag.barcode) row.barcode = frag.barcode;
 		if (frag.seasons.length) row.seasons = frag.seasons;
 		if (frag.occasions.length) row.occasions = frag.occasions;
 		return row;
@@ -349,10 +494,75 @@ export function mergeFragrance(primary: Fragrance, fallback: Fragrance): Fragran
 		middleNotes,
 		baseNotes,
 		generalNotes: hasPyramid ? [] : list(primary.generalNotes, fallback.generalNotes),
+		allergens: list(primary.allergens, fallback.allergens),
+		barcode: text(primary.barcode, fallback.barcode),
 		seasons: list(primary.seasons, fallback.seasons),
 		occasions: list(primary.occasions, fallback.occasions),
 		complete: primary.complete || fallback.complete,
 	};
+}
+
+function parseDelimitedText(raw: string): Record<string, string>[] {
+	const firstBreak = raw.search(/\r?\n/);
+	const headerLine = firstBreak >= 0 ? raw.slice(0, firstBreak) : raw;
+	const pipes = (headerLine.match(/\|/g) ?? []).length;
+	const commas = (headerLine.match(/,/g) ?? []).length;
+	const delimiter = pipes > commas && pipes >= 2 ? "|" : ",";
+	if (delimiter === "," && commas === 0) return [];
+
+	const rows: string[][] = [];
+	let row: string[] = [];
+	let field = "";
+	let inQuotes = false;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i] ?? "";
+		if (inQuotes) {
+			if (ch === '"') {
+				if (raw[i + 1] === '"') {
+					field += '"';
+					i++;
+				} else {
+					inQuotes = false;
+				}
+			} else {
+				field += ch;
+			}
+			continue;
+		}
+		if (ch === '"' && field.length === 0) {
+			inQuotes = true;
+		} else if (ch === delimiter) {
+			row.push(field);
+			field = "";
+		} else if (ch === "\n" || ch === "\r") {
+			if (ch === "\r" && raw[i + 1] === "\n") i++;
+			row.push(field);
+			if (row.some((cell) => cell.trim().length > 0)) rows.push(row);
+			row = [];
+			field = "";
+			if (rows.length > MAX_INDEX_ENTRIES) break;
+		} else {
+			field += ch;
+		}
+	}
+	if (field.length > 0 || row.length > 0) {
+		row.push(field);
+		if (row.some((cell) => cell.trim().length > 0)) rows.push(row);
+	}
+	if (rows.length < 2) return [];
+	const headers = (rows[0] ?? []).map((h) => h.trim());
+	const records: Record<string, string>[] = [];
+	for (let r = 1; r < rows.length; r++) {
+		const cells = rows[r] ?? [];
+		const record: Record<string, string> = {};
+		for (let c = 0; c < headers.length; c++) {
+			const key = headers[c];
+			if (!key || FORBIDDEN_KEYS.has(key)) continue;
+			record[key] = cells[c] ?? "";
+		}
+		records.push(record);
+	}
+	return records;
 }
 
 /** Normalize a parsed JSON value into an index. Throws on a non-array. */
@@ -368,22 +578,243 @@ export function normalizeIndex(parsed: unknown): Fragrance[] {
 }
 
 /**
- * Parse raw JSON into an index. The paste limit only applies to pasted text;
- * vault files are size-checked by the caller.
+ * Parse raw JSON, JSONL, or CSV/pipe-delimited text into an index.
+ * The paste limit only applies to pasted text; vault files are size-checked by the caller.
  */
 export function parseIndex(raw: string, options: { pasted: boolean }): Fragrance[] {
 	if (options.pasted && raw.length > MAX_PASTE_CHARS) {
-		throw new Error("That JSON is larger than 8 MB. Put the file in your vault and enter its path instead.");
+		throw new Error("That dataset is larger than 8 MB. Put the file in your vault and enter its path instead.");
 	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(raw);
-	} catch {
-		throw new Error("That isn't valid JSON.");
+	const clean = raw.startsWith("\uFEFF") ? raw.slice(1).trim() : raw.trim();
+	if (!clean) throw new Error("No fragrance data was provided.");
+
+	let items: unknown[] | null = null;
+	if (clean.startsWith("[")) {
+		try {
+			const parsed: unknown = JSON.parse(clean);
+			if (Array.isArray(parsed)) items = parsed;
+		} catch {
+			throw new Error("That isn't valid JSON.");
+		}
+	} else if (clean.startsWith("{")) {
+		try {
+			const parsed: unknown = JSON.parse(clean);
+			if (isRecord(parsed)) {
+				const wrapped = parsed.fragrances ?? parsed.results ?? parsed.products ?? parsed.items;
+				items = Array.isArray(wrapped) ? wrapped : [parsed];
+			}
+		} catch {
+			const lines = clean.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+			const jsonl: unknown[] = [];
+			for (const line of lines) {
+				try {
+					jsonl.push(JSON.parse(line));
+				} catch {
+					throw new Error("That isn't valid JSON or JSONL.");
+				}
+				if (jsonl.length >= MAX_INDEX_ENTRIES) break;
+			}
+			items = jsonl;
+		}
+	} else {
+		const delimited = parseDelimitedText(clean);
+		if (delimited.length) items = delimited;
+		else throw new Error("That isn't valid JSON, JSONL, or CSV.");
 	}
-	const index = normalizeIndex(parsed);
+
+	const index = normalizeIndex(items);
 	if (!index.length) throw new Error("No fragrances with a name and brand were found.");
 	return index;
+}
+
+function scentoSlugFromPage(page: unknown, fallbackName: string): string {
+	if (typeof page === "string") {
+		const match = /\/perfumes\/([^/?#]+)/i.exec(page);
+		if (match?.[1]) return clip(match[1], 160);
+	}
+	return clip(fallbackName, 160);
+}
+
+/** Normalize a Scento `/perfumes?q=...` search match into a ProviderResult. */
+export function normalizeScentoMatch(raw: unknown): ProviderResult | null {
+	if (!isRecord(raw)) return null;
+	const name = asString(raw.name, 200);
+	const brand = asString(raw.house, 200);
+	if (!name || !brand) return null;
+	const family = asString(raw.family, 80);
+	const frag = normalizeFragrance({
+		name,
+		brand,
+		accords: family ? [family] : [],
+	});
+	if (!frag) return null;
+	return {
+		fragrance: frag,
+		providerRef: scentoSlugFromPage(raw.page, `${name} ${brand}`),
+	};
+}
+
+/** Normalize a Scento `/perfumes/{slug}` portrait response into a Fragrance. */
+export function normalizeScentoPortrait(body: unknown): Fragrance | null {
+	if (!isRecord(body)) return null;
+	const detail = isRecord(body.detail) ? body.detail : body;
+	const name = asString(detail.name, 200);
+	const brand = asString(detail.house, 200);
+	if (!name || !brand) return null;
+	const pyramid = isRecord(detail.pyramid) ? detail.pyramid : {};
+	const wears = isRecord(detail.wears) ? detail.wears : {};
+	const seasons = asStringList(wears.seasons).map((s) => ({ name: s, score: 2 }));
+	const occasions = asStringList(wears.hours).map((h) => ({ name: h, score: 2 }));
+	const accords = uniqueStrings([
+		...asStringList(detail.character_words),
+		...(asString(detail.family, 80) ? [asString(detail.family, 80)] : []),
+	]);
+	const frag = normalizeFragrance({
+		name,
+		brand,
+		year: detail.year,
+		oilType: detail.concentration,
+		accords,
+		topNotes: pyramid.top,
+		middleNotes: pyramid.heart ?? pyramid.middle,
+		baseNotes: pyramid.base,
+		generalNotes: detail.notes,
+		seasons,
+		occasions,
+	});
+	if (!frag) return null;
+	return { ...frag, complete: true };
+}
+
+/** Normalize a Scento `/perfumes/{slug}/neighbours` response into ProviderResult[]. */
+export function normalizeScentoNeighbours(body: unknown, limit = 12): ProviderResult[] {
+	if (!isRecord(body)) return [];
+	const detail = isRecord(body.detail) ? body.detail : body;
+	const list = detail.neighbours;
+	if (!Array.isArray(list)) return [];
+	const results: ProviderResult[] = [];
+	for (const item of list.slice(0, limit)) {
+		if (!isRecord(item)) continue;
+		const base = normalizeScentoMatch(item);
+		if (!base) continue;
+		const shared = asStringList(item.shared, 6);
+		const diff = asString(item.difference, 140);
+		const summary = shared.length ? `Shared: ${shared.join(", ")}` : diff;
+		results.push({
+			...base,
+			similarityNote: summary || undefined,
+		});
+	}
+	return results;
+}
+
+/** Normalize a RapidAPI FragranceFinder `/v1/search` or `/v1/perfumes/{id}` payload. */
+export function normalizeRapidApiPerfume(raw: unknown, isDetail = false): ProviderResult | null {
+	if (!isRecord(raw)) return null;
+	const notes = isRecord(raw.notes) ? raw.notes : {};
+	const family = asString(raw.family, 80);
+	const accords = asStringList(raw.accords);
+	const resolvedAccords = accords.length ? accords : (family ? [family] : []);
+	const frag = normalizeFragrance({
+		name: raw.name,
+		brand: raw.brand,
+		year: raw.year,
+		gender: raw.gender,
+		imageUrl: raw.image_url,
+		accords: resolvedAccords,
+		topNotes: notes.top,
+		middleNotes: notes.heart ?? notes.middle,
+		baseNotes: notes.base,
+		generalNotes: notes.other,
+	});
+	if (!frag) return null;
+	const providerRef = asString(raw.id, 120) || undefined;
+	return {
+		fragrance: isDetail ? { ...frag, complete: true } : frag,
+		providerRef,
+	};
+}
+
+/** Normalize a RapidAPI FragranceFinder `/v1/dupes` response into ProviderResult[]. */
+export function normalizeRapidApiDupes(body: unknown, limit = 12): ProviderResult[] {
+	if (!isRecord(body) || !Array.isArray(body.dupes)) return [];
+	const results: ProviderResult[] = [];
+	for (const item of body.dupes.slice(0, limit)) {
+		if (!isRecord(item)) continue;
+		const base = normalizeRapidApiPerfume(item, false);
+		if (!base) continue;
+		const score = typeof item.score === "number" && Number.isFinite(item.score) ? Math.round(item.score) : undefined;
+		const label = asString(item.label, 30);
+		const budget = item.budget === true ? "budget" : "";
+		const reasons = asStringList(item.reasons, 2);
+		const tagParts = [label, budget].filter(Boolean).join(" · ");
+		const similarityNote = [tagParts, reasons[0] ?? ""].filter(Boolean).join(" — ") || undefined;
+		results.push({
+			...base,
+			similarityScore: score,
+			similarityNote,
+		});
+	}
+	return results;
+}
+
+/** Normalize a Fragella `/api/v1/fragrances/similar` response into ProviderResult[]. */
+export function normalizeFragellaSimilar(body: unknown, limit = 12): ProviderResult[] {
+	const items = Array.isArray(body)
+		? body
+		: isRecord(body) && Array.isArray(body.similar_fragrances)
+			? body.similar_fragrances
+			: [];
+	const results: ProviderResult[] = [];
+	for (const item of items.slice(0, limit)) {
+		const frag = normalizeFragrance(item);
+		if (!frag) continue;
+		let similarityScore: number | undefined;
+		if (isRecord(item) && typeof item.SimilarityScore === "number" && Number.isFinite(item.SimilarityScore)) {
+			similarityScore = item.SimilarityScore <= 1
+				? Math.round(item.SimilarityScore * 100)
+				: Math.round(item.SimilarityScore);
+		}
+		results.push({ fragrance: frag, similarityScore });
+	}
+	return results;
+}
+
+function inferObfOilType(categories: string[]): string {
+	const joined = categories.join(" ").toLowerCase();
+	if (joined.includes("extrait")) return "Extrait de Parfum";
+	if (joined.includes("eau-de-parfum") || joined.includes("eau de parfum")) return "Eau de Parfum";
+	if (joined.includes("eau-de-toilette") || joined.includes("eau de toilette")) return "Eau de Toilette";
+	if (joined.includes("eau-de-cologne") || joined.includes("eau de cologne")) return "Eau de Cologne";
+	return "";
+}
+
+function inferObfGender(categories: string[]): string {
+	const joined = categories.join(" ").toLowerCase();
+	if (joined.includes("unisex")) return "unisex";
+	if (joined.includes("men's") || joined.includes("mens") || joined.includes("for-men")) return "men";
+	if (joined.includes("women's") || joined.includes("womens") || joined.includes("for-women")) return "women";
+	return "";
+}
+
+/** Normalize an Open Beauty Facts product object into a Fragrance. */
+export function normalizeOpenBeautyFactsProduct(raw: unknown): Fragrance | null {
+	if (!isRecord(raw)) return null;
+	const name = pickString(raw, ["product_name", "product_name_en", "generic_name"], 200);
+	const rawBrand = pickString(raw, ["brands"], 200);
+	const brand = rawBrand.split(",")[0]?.trim() || "";
+	if (!name || !brand) return null;
+	const categories = asStringList(raw.categories_tags);
+	const frag = normalizeFragrance({
+		name,
+		brand,
+		gender: inferObfGender(categories),
+		oilType: inferObfOilType(categories),
+		imageUrl: raw.image_front_url ?? raw.image_url,
+		allergens: raw.allergens_tags,
+		barcode: raw.code,
+	});
+	return frag;
 }
 
 /** Lowercase, strip accents and punctuation, and pad with spaces so word boundaries form trigrams. */
@@ -543,6 +974,8 @@ function rawTemplateValues(frag: Fragrance): Record<string, string> {
 		"{{middle_notes}}": frag.middleNotes.join(", "),
 		"{{base_notes}}": frag.baseNotes.join(", "),
 		"{{all_notes}}": allNotes.join(", "),
+		"{{allergens}}": frag.allergens.join(", "),
+		"{{barcode}}": frag.barcode,
 		"{{best_season}}": seasons[0]?.name ?? "",
 		"{{best_occasion}}": occasions[0]?.name ?? "",
 		"{{season_ranking}}": rankingText(seasons),
@@ -558,6 +991,7 @@ function listTemplateValues(frag: Fragrance): Record<string, string> {
 		"{{middle_notes_list}}": yamlList(frag.middleNotes),
 		"{{base_notes_list}}": yamlList(frag.baseNotes),
 		"{{all_notes_list}}": yamlList(allNotesOf(frag)),
+		"{{allergens_list}}": yamlList(frag.allergens),
 	};
 }
 
@@ -629,6 +1063,8 @@ export function buildDefaultNote(frag: Fragrance): string {
 		`middle_notes: ${yamlList(frag.middleNotes)}`,
 		`base_notes: ${yamlList(frag.baseNotes)}`,
 		`all_notes: ${yamlList(allNotes)}`,
+		...(frag.allergens.length ? [`allergens: ${yamlList(frag.allergens)}`] : []),
+		...(frag.barcode ? [`barcode: ${yamlQuote(frag.barcode)}`] : []),
 		`best_season: ${yamlQuote(seasons[0]?.name ?? "")}`,
 		`best_occasion: ${yamlQuote(occasions[0]?.name ?? "")}`,
 		`image: ${yamlQuote(frag.imageUrl)}`,
@@ -694,6 +1130,13 @@ export function buildDefaultNote(frag: Fragrance): string {
 			for (const occasion of occasions) body.push(`- ${markdownText(capitalize(occasion.name))}: ${bar(occasion.score, occasionMax)} *(${occasion.score.toFixed(2)})*`);
 			body.push("");
 		}
+	}
+
+	if (frag.allergens.length || frag.barcode) {
+		body.push("## Bottle & allergens");
+		if (frag.barcode) body.push(`- **Barcode:** ${markdownText(frag.barcode)}`);
+		if (frag.allergens.length) body.push(`- **Allergens:** ${frag.allergens.map(markdownText).join(", ")}`);
+		body.push("");
 	}
 
 	body.push("## My notes");

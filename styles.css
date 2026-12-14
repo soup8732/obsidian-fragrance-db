@@ -90,12 +90,17 @@
 }
 
 .fragrance-db-result-meta,
-.fragrance-db-result-accords {
+.fragrance-db-result-accords,
+.fragrance-db-result-note {
 	color: var(--text-muted);
 	font-size: 0.8em;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+.fragrance-db-result-note {
+	font-style: italic;
 }
 
 .fragrance-db-badge {
